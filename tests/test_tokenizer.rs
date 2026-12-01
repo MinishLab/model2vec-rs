@@ -122,3 +122,23 @@ fn backend_reports_the_implementation() {
     assert_eq!(bpe.backend(), TokenizerBackend::Tokenizers);
     assert_eq!(bpe.backend().as_str(), "tokenizers");
 }
+
+#[test]
+fn char_cut_can_leave_no_ids() {
+    let tokenizer = StaticTokenizer::from_file(TOKENIZER).unwrap();
+    let text = format!("{}hello world", " ".repeat(2 * tokenizer.median_token_length()));
+    assert!(tokenizer.tokenize(&text, Some(2)).is_empty());
+    assert_eq!(tokenizer.tokenize(&text, None).len(), 2);
+}
+
+#[test]
+fn special_tokens_in_the_text_are_kept() {
+    let tokenizer = StaticTokenizer::from_file(TOKENIZER).unwrap();
+    let crate_tokenizer = Tokenizer::from_file(TOKENIZER).unwrap();
+    let cls = crate_tokenizer.token_to_id("[CLS]").unwrap();
+    let sep = crate_tokenizer.token_to_id("[SEP]").unwrap();
+    let ids = tokenizer.tokenize("[CLS] hello [SEP]", None);
+    assert_eq!(ids.first(), Some(&cls));
+    assert_eq!(ids.last(), Some(&sep));
+    assert!(!tokenizer.tokenize("hello", None).contains(&cls));
+}

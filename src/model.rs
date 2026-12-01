@@ -178,8 +178,9 @@ impl LoadedTokenizer {
         }
     }
 
-    /// Append the token IDs of one text to `out`: the first `max_length`
-    /// tokens, without the unk token, as pooling sees them.
+    /// Append the token IDs of one text to `out` as pooling sees them: the
+    /// text cut to `max_length * median_token_length` characters, its IDs cut
+    /// to the first `max_length`, and the unk token removed.
     fn tokenize_into(&self, text: &str, max_length: Option<usize>, out: &mut Vec<u32>) {
         self.with_ids(text, max_length, |ids| {
             let ids = &ids[..max_length.map_or(ids.len(), |max_tok| max_tok.min(ids.len()))];
@@ -218,8 +219,17 @@ impl TokenizerBackend {
 const TOKENIZE_CHUNK: usize = 64;
 
 /// The tokenizer of a Model2Vec model, producing the token IDs that the model
-/// pools: truncated to `max_length` tokens, without special tokens or the
-/// unk token.
+/// pools.
+///
+/// With a `max_length`, a text is first cut to its first
+/// `max_length * median_token_length` characters, whitespace included, and
+/// its token IDs are then cut to the first `max_length`. The character cut can
+/// leave fewer than `max_length` IDs, or none: a text that starts with that
+/// many spaces gives no IDs, even if words follow.
+///
+/// Special tokens such as `[CLS]` and `[SEP]` are not added around the text,
+/// but special tokens written in the text itself are kept as their IDs. Only
+/// the unk token is removed.
 ///
 /// Clones share the tokenizer instead of copying it.
 #[derive(Debug, Clone)]
@@ -247,7 +257,10 @@ impl StaticTokenizer {
         })
     }
 
-    /// Token IDs of one text, truncated to `max_length` tokens, or not truncated if `None`.
+    /// Token IDs of one text. With a `max_length`, the text is first cut to
+    /// `max_length * median_token_length` characters and its IDs then to the
+    /// first `max_length`; `None` cuts neither. No special tokens are added,
+    /// special tokens in the text are kept, and the unk token is removed.
     pub fn tokenize(&self, text: &str, max_length: Option<usize>) -> Vec<u32> {
         let mut ids = Vec::new();
         self.inner.tokenize_into(text, max_length, &mut ids);
@@ -256,7 +269,8 @@ impl StaticTokenizer {
 
     /// Token IDs of many texts, concatenated, and the offsets of each text in them:
     /// the IDs of text `i` are `ids[offsets[i]..offsets[i + 1]]`, and `offsets` has
-    /// `sentences.len() + 1` entries.
+    /// `sentences.len() + 1` entries. Each text is cut and tokenized as in
+    /// [`StaticTokenizer::tokenize`].
     pub fn tokenize_flat<S: AsRef<str> + Sync>(
         &self,
         sentences: &[S],
@@ -286,8 +300,8 @@ impl StaticTokenizer {
         (ids, offsets)
     }
 
-    /// Median char length of the vocabulary's tokens, used to cut texts to
-    /// `max_length` before tokenizing.
+    /// Median char length of the vocabulary's tokens. With a `max_length`,
+    /// texts are cut to `max_length` times this many characters before tokenizing.
     pub fn median_token_length(&self) -> usize {
         self.inner.median_token_length
     }

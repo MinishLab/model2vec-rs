@@ -402,11 +402,17 @@ impl PyTokenizer {
 
     /// Tokenize one or more sentences into flat token IDs and offsets.
     ///
-    /// Sentences are cut to `max_length` tokens. Special tokens and the unk token are left out.
+    /// With a `max_length`, each sentence is first cut to its first `max_length * median_token_length`
+    /// characters, whitespace included, and its token IDs are then cut to the first `max_length`. The
+    /// character cut can leave fewer than `max_length` IDs, or none: a sentence that starts with that many
+    /// spaces gives no IDs, even if words follow.
+    ///
+    /// Special tokens such as `[CLS]` and `[SEP]` are not added around the sentence, but special tokens
+    /// written in the sentence itself are kept as their IDs. Only the unk token is removed.
     ///
     /// Args:
     ///     sentences: A single string or a sequence of strings.
-    ///     max_length: Maximum number of tokens per sentence, or None for no limit.
+    ///     max_length: Maximum number of tokens per sentence, or None to cut neither characters nor tokens.
     ///
     /// Returns:
     ///     A tuple `(ids, offsets)` of an int32 array of all token IDs and an int64 array of
@@ -433,7 +439,8 @@ impl PyTokenizer {
         ))
     }
 
-    /// Median char length of the vocabulary's tokens, used to cut sentences to `max_length` before tokenizing.
+    /// Median char length of the vocabulary's tokens. With a `max_length`, sentences are cut to `max_length`
+    /// times this many characters before tokenizing.
     #[getter]
     fn median_token_length(&self) -> usize {
         self.tokenizer.median_token_length()

@@ -81,12 +81,22 @@ class Tokenizer:
     ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int64]]:
         """Tokenize one or more sentences into flat token IDs and offsets.
 
-        Sentences are cut to `max_length` tokens. Special tokens and the unk token are left out.
+        With a `max_length`, each sentence is first cut to its first `max_length * median_token_length`
+        characters, whitespace included, and its token IDs are then cut to the first `max_length`. The character
+        cut can leave fewer than `max_length` IDs, or none: a sentence that starts with that many spaces gives no
+        IDs, even if words follow. With `max_length=None`, neither cut is made.
+
+        Special tokens such as `[CLS]` and `[SEP]` are not added around the sentence, but special tokens written
+        in the sentence itself are kept as their IDs. Only the unk token is removed.
+
         The IDs of sentence `i` are `ids[offsets[i]:offsets[i + 1]]`, and `offsets` has `len(sentences) + 1` entries.
         """
     @property
     def median_token_length(self) -> int:
-        """Median char length of the vocabulary's tokens, used to cut sentences to `max_length` before tokenizing."""
+        """Median char length of the vocabulary's tokens.
+
+        With a `max_length`, sentences are cut to `max_length` times this many characters before tokenizing.
+        """
     @property
     def unk_token_id(self) -> int | None:
         """The ID of the unk token, which is left out of the token IDs, or None if there is none."""

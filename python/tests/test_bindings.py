@@ -517,3 +517,13 @@ def test_tokenizer_loaders_agree(tokenizer: model2vec_rs.Tokenizer, model: Stati
 def test_tokenizer_rejects_invalid_json() -> None:
     with pytest.raises(Exception):
         model2vec_rs.Tokenizer.from_str("not json")
+
+
+def test_tokenize_char_cut_and_special_tokens(tokenizer: model2vec_rs.Tokenizer) -> None:
+    text = " " * (2 * tokenizer.median_token_length) + "hello world"
+    assert tokenizer.tokenize(text, max_length=2)[0].tolist() == []
+    assert len(tokenizer.tokenize(text)[0]) == 2
+    with_special, _ = tokenizer.tokenize("[CLS] hello [SEP]")
+    plain, _ = tokenizer.tokenize("hello")
+    assert len(with_special) == len(plain) + 2
+    assert with_special[1:-1].tolist() == plain.tolist()
