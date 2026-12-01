@@ -1,6 +1,6 @@
 import os
 from collections.abc import Sequence
-from typing import overload
+from typing import Literal, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -48,6 +48,9 @@ class StaticModel:
         normalize: bool | None = None,
     ) -> npt.NDArray[np.float32]: ...
     @property
+    def tokenizer(self) -> Tokenizer:
+        """The model's tokenizer, which shares its state with the model."""
+    @property
     def dim(self) -> int: ...
     @property
     def normalize(self) -> bool: ...
@@ -64,4 +67,36 @@ class StaticModel:
         """The token weights of a model built with `from_arrays`, as a read-only array over the model's memory.
 
         None if the model has no weights or was loaded with `from_pretrained`.
+        """
+
+class Tokenizer:
+    @staticmethod
+    def from_str(tokenizer: str) -> Tokenizer:
+        """Load a tokenizer from a `tokenizer.json` string."""
+    @staticmethod
+    def from_file(path: str | os.PathLike[str]) -> Tokenizer:
+        """Load a tokenizer from a `tokenizer.json` file."""
+    def tokenize(
+        self, sentences: str | Sequence[str], max_length: int | None = None
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int64]]:
+        """Tokenize one or more sentences into flat token IDs and offsets.
+
+        Sentences are cut to `max_length` tokens. Special tokens and the unk token are left out.
+        The IDs of sentence `i` are `ids[offsets[i]:offsets[i + 1]]`, and `offsets` has `len(sentences) + 1` entries.
+        """
+    @property
+    def median_token_length(self) -> int:
+        """Median char length of the vocabulary's tokens, used to cut sentences to `max_length` before tokenizing."""
+    @property
+    def unk_token_id(self) -> int | None:
+        """The ID of the unk token, which is left out of the token IDs, or None if there is none."""
+    @property
+    def vocab_size(self) -> int:
+        """One past the largest token ID the tokenizer can produce."""
+    @property
+    def backend(self) -> Literal["wordpiece", "unigram", "tokenizers"]:
+        """Which implementation the tokenizer uses.
+
+        "wordpiece" or "unigram" for the custom WordPiece tokenizer or Unigram model, or "tokenizers" for the
+        `tokenizers` crate.
         """

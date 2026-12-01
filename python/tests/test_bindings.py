@@ -459,3 +459,61 @@ def test_from_arrays_too_few_weights() -> None:
 def test_missing_model() -> None:
     with pytest.raises(RuntimeError):
         StaticModel.from_pretrained("/nonexistent/path/to/model")
+
+
+@pytest.fixture(scope="module")
+def tokenizer() -> model2vec_rs.Tokenizer:
+    return model2vec_rs.Tokenizer.from_file(FIXTURES / "test-model-float32" / "tokenizer.json")
+
+
+def test_tokenize_flat(tokenizer: model2vec_rs.Tokenizer) -> None:
+    sentences = ["hello world", "", "hello ☃ world", "a longer sentence " * 20]
+    ids, offsets = tokenizer.tokenize(sentences)
+    assert ids.dtype == np.int32
+    assert offsets.dtype == np.int64
+    assert offsets.tolist()[0] == 0
+    assert offsets.tolist()[-1] == len(ids)
+    assert len(offsets) == len(sentences) + 1
+    per_sentence = [tokenizer.tokenize(sentence)[0].tolist() for sentence in sentences]
+    assert [ids[offsets[i] : offsets[i + 1]].tolist() for i in range(len(sentences))] == per_sentence
+    assert per_sentence[1] == []
+    assert tokenizer.unk_token_id not in ids
+
+
+def test_tokenize_single_string(tokenizer: model2vec_rs.Tokenizer) -> None:
+    ids, offsets = tokenizer.tokenize("hello world")
+    assert offsets.tolist() == [0, len(ids)]
+    assert ids.tolist() == tokenizer.tokenize(["hello world"])[0].tolist()
+
+
+def test_tokenize_max_length(tokenizer: model2vec_rs.Tokenizer) -> None:
+    text = "hello world " * 100
+    full, _ = tokenizer.tokenize(text)
+    truncated, offsets = tokenizer.tokenize(text, max_length=5)
+    assert truncated.tolist() == full[:5].tolist()
+    assert offsets.tolist() == [0, 5]
+
+
+def test_tokenize_no_sentences(tokenizer: model2vec_rs.Tokenizer) -> None:
+    ids, offsets = tokenizer.tokenize([])
+    assert len(ids) == 0
+    assert offsets.tolist() == [0]
+
+
+def test_tokenizer_loaders_agree(tokenizer: model2vec_rs.Tokenizer, model: StaticModel) -> None:
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    sentences = ["hello world", "another sentence here"]
+    expected = [array.tolist() for array in tokenizer.tokenize(sentences, max_length=3)]
+    for other in [model2vec_rs.Tokenizer.from_str(text), model.tokenizer]:
+        assert [array.tolist() for array in other.tokenize(sentences, max_length=3)] == expected
+        assert other.vocab_size == tokenizer.vocab_size == tokenizers_vocab_size(text)
+        assert other.median_token_length == tokenizer.median_token_length
+        assert other.unk_token_id == tokenizer.unk_token_id
+        assert other.backend == tokenizer.backend
+    assert tokenizer.backend == "wordpiece"
+    assert repr(tokenizer) == f"Tokenizer(vocab_size={tokenizer.vocab_size}, backend='wordpiece')"
+
+
+def test_tokenizer_rejects_invalid_json() -> None:
+    with pytest.raises(Exception):
+        model2vec_rs.Tokenizer.from_str("not json")

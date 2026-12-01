@@ -38,7 +38,7 @@ pub struct StaticModel {
 
 #[derive(Debug)]
 struct StaticModelInner {
-    tokenizer: LoadedTokenizer,
+    tokenizer: Arc<LoadedTokenizer>,
     embeddings: Embeddings,
     dim: usize,
     /// Per-row scale applied after the token weight; set by `quantize_int8`.
@@ -149,17 +149,186 @@ impl LoadedTokenizer {
     }
 }
 
-/// Median byte length of the vocabulary's tokens (1 for an empty vocabulary).
+impl LoadedTokenizer {
+    /// Char-level truncation to max_tokens * median_token_length
+    fn truncate_str<'a>(&self, s: &'a str, max_tokens: usize) -> &'a str {
+        s.char_indices()
+            .nth(max_tokens.saturating_mul(self.median_token_length))
+            .map_or(s, |(byte_idx, _)| &s[..byte_idx])
+    }
+
+    /// Truncate and tokenize one text, and call `f` with its token IDs.
+    /// Uses the custom WordPiece tokenizer or Unigram model when the model
+    /// matches that pipeline; other pipelines use the `tokenizers` crate.
+    /// The IDs are not yet cut to `max_length` and may contain the unk token.
+    #[inline(always)]
+    fn with_ids<R>(&self, text: &str, max_length: Option<usize>, f: impl FnOnce(&[u32]) -> R) -> R {
+        let text = max_length.map_or(text, |max_tok| self.truncate_str(text, max_tok));
+        match &self.tokenization {
+            Tokenization::WordPiece(ft) => TOKEN_IDS.with_borrow_mut(|ids| {
+                ids.clear();
+                ft.encode_ids_into(text, ids);
+                f(ids)
+            }),
+            Tokenization::Unigram(tokenizer, fu) => f(&fu.encode_ids(tokenizer, text).expect("tokenization failed")),
+            Tokenization::Crate(tokenizer) => f(tokenizer
+                .encode_fast(text, false)
+                .expect("tokenization failed")
+                .get_ids()),
+        }
+    }
+
+    /// Append the token IDs of one text to `out`: the first `max_length`
+    /// tokens, without the unk token, as pooling sees them.
+    fn tokenize_into(&self, text: &str, max_length: Option<usize>, out: &mut Vec<u32>) {
+        self.with_ids(text, max_length, |ids| {
+            let ids = &ids[..max_length.map_or(ids.len(), |max_tok| max_tok.min(ids.len()))];
+            match self.unk_token_id {
+                None => out.extend_from_slice(ids),
+                Some(unk) => out.extend(ids.iter().copied().filter(|&id| id as usize != unk)),
+            }
+        })
+    }
+}
+
+/// Which implementation a [`StaticTokenizer`] tokenizes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TokenizerBackend {
+    /// The custom WordPiece tokenizer, which keeps no `tokenizers::Tokenizer`.
+    WordPiece,
+    /// The custom Unigram model, on top of the `tokenizers` crate's pre-processing.
+    Unigram,
+    /// The `tokenizers` crate, for pipelines neither custom tokenizer reproduces.
+    Tokenizers,
+}
+
+impl TokenizerBackend {
+    /// The backend's name: `"wordpiece"`, `"unigram"` or `"tokenizers"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WordPiece => "wordpiece",
+            Self::Unigram => "unigram",
+            Self::Tokenizers => "tokenizers",
+        }
+    }
+}
+
+/// Sentences per parallel task in [`StaticTokenizer::tokenize_flat`].
+const TOKENIZE_CHUNK: usize = 64;
+
+/// The tokenizer of a Model2Vec model, producing the token IDs that the model
+/// pools: truncated to `max_length` tokens, without special tokens or the
+/// unk token.
+///
+/// Clones share the tokenizer instead of copying it.
+#[derive(Debug, Clone)]
+pub struct StaticTokenizer {
+    inner: Arc<LoadedTokenizer>,
+}
+
+impl StaticTokenizer {
+    /// Load from `tokenizer.json` bytes.
+    pub fn from_bytes<T: AsRef<[u8]>>(bytes: T) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(LoadedTokenizer::from_bytes(bytes.as_ref())?),
+        })
+    }
+
+    /// Load from a `tokenizer.json` file.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::from_bytes(fs::read(path).context("failed to read tokenizer.json")?)
+    }
+
+    /// Wrap a deserialized tokenizer. Its truncation and padding are ignored.
+    pub fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(LoadedTokenizer::from_tokenizer(tokenizer)?),
+        })
+    }
+
+    /// Token IDs of one text, truncated to `max_length` tokens, or not truncated if `None`.
+    pub fn tokenize(&self, text: &str, max_length: Option<usize>) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.inner.tokenize_into(text, max_length, &mut ids);
+        ids
+    }
+
+    /// Token IDs of many texts, concatenated, and the offsets of each text in them:
+    /// the IDs of text `i` are `ids[offsets[i]..offsets[i + 1]]`, and `offsets` has
+    /// `sentences.len() + 1` entries.
+    pub fn tokenize_flat<S: AsRef<str> + Sync>(
+        &self,
+        sentences: &[S],
+        max_length: Option<usize>,
+    ) -> (Vec<u32>, Vec<usize>) {
+        let chunks: Vec<&[S]> = sentences.chunks(TOKENIZE_CHUNK).collect();
+        let parts: Vec<(Vec<u32>, Vec<usize>)> = chunks
+            .maybe_par_iter()
+            .map(|chunk| {
+                let mut ids = Vec::new();
+                let mut ends = Vec::with_capacity(chunk.len());
+                for text in chunk.iter() {
+                    self.inner.tokenize_into(text.as_ref(), max_length, &mut ids);
+                    ends.push(ids.len());
+                }
+                (ids, ends)
+            })
+            .collect();
+        let mut ids = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
+        let mut offsets = Vec::with_capacity(sentences.len() + 1);
+        offsets.push(0);
+        for (part, ends) in parts {
+            let base = ids.len();
+            offsets.extend(ends.into_iter().map(|end| base + end));
+            ids.extend_from_slice(&part);
+        }
+        (ids, offsets)
+    }
+
+    /// Median char length of the vocabulary's tokens, used to cut texts to
+    /// `max_length` before tokenizing.
+    pub fn median_token_length(&self) -> usize {
+        self.inner.median_token_length
+    }
+
+    /// The ID of the unk token, which is left out of the token IDs, if the tokenizer has one.
+    pub fn unk_token_id(&self) -> Option<usize> {
+        self.inner.unk_token_id
+    }
+
+    /// One past the largest token ID the tokenizer can produce.
+    pub fn vocab_size(&self) -> usize {
+        self.inner.id_bound
+    }
+
+    /// Which implementation this tokenizer tokenizes with.
+    pub fn backend(&self) -> TokenizerBackend {
+        match self.inner.tokenization {
+            Tokenization::WordPiece(_) => TokenizerBackend::WordPiece,
+            Tokenization::Unigram(..) => TokenizerBackend::Unigram,
+            Tokenization::Crate(_) => TokenizerBackend::Tokenizers,
+        }
+    }
+}
+
+/// Median char length of the vocabulary's tokens, rounded down, as model2vec
+/// computes it (1 for an empty vocabulary).
 pub(crate) fn median_token_length<'a>(tokens: impl Iterator<Item = &'a str>) -> usize {
-    let mut lens: Vec<usize> = tokens.map(str::len).collect();
+    let mut lens: Vec<usize> = tokens.map(|token| token.chars().count()).collect();
     lens.sort_unstable();
-    lens.get(lens.len() / 2).copied().unwrap_or(1)
+    let mid = lens.len() / 2;
+    match lens.len() {
+        0 => 1,
+        n if n % 2 == 1 => lens[mid],
+        _ => (lens[mid - 1] + lens[mid]) / 2,
+    }
 }
 
 /// Compute median token length, unk_token_id and one past the largest token ID from tokenizer.
 fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usize)> {
     let vocab = tokenizer.get_vocab(false);
-    let median_token_length = median_token_length(vocab.keys().map(String::as_str));
+    let median_token_length = median_token_length(tokenizer.get_vocab(true).keys().map(String::as_str));
     let id_bound = vocab
         .values()
         .chain(tokenizer.get_added_vocabulary().get_added_tokens_decoder().keys())
@@ -671,7 +840,7 @@ impl StaticModel {
         }
         Ok(Self {
             inner: Arc::new(StaticModelInner {
-                tokenizer,
+                tokenizer: Arc::new(tokenizer),
                 embeddings,
                 dim: cols,
                 row_scales: None,
@@ -732,13 +901,6 @@ impl StaticModel {
             inner: Arc::new(inner),
             max_length: self.max_length,
         }
-    }
-
-    /// Char-level truncation to max_tokens * median_token_length
-    fn truncate_str(s: &str, max_tokens: usize, median_len: usize) -> &str {
-        s.char_indices()
-            .nth(max_tokens.saturating_mul(median_len))
-            .map_or(s, |(byte_idx, _)| &s[..byte_idx])
     }
 
     /// Encode texts into embeddings.
@@ -837,24 +999,15 @@ impl StaticModel {
 
     /// Truncate, tokenize and pool one text into `out`, which must hold `dim` zeros.
     fn encode_into(&self, text: &str, max_length: Option<usize>, normalize: bool, out: &mut [f32]) {
-        let model = &self.inner;
-        let text = max_length.map_or(text, |max_tok| {
-            Self::truncate_str(text, max_tok, model.tokenizer.median_token_length)
-        });
-        match &model.tokenizer.tokenization {
-            Tokenization::WordPiece(ft) => TOKEN_IDS.with_borrow_mut(|ids| {
-                ids.clear();
-                ft.encode_ids_into(text, ids);
-                self.pool_ids(ids, max_length, normalize, out)
-            }),
-            Tokenization::Unigram(tokenizer, fu) => {
-                let ids = fu.encode_ids(tokenizer, text).expect("tokenization failed");
-                self.pool_ids(&ids, max_length, normalize, out)
-            }
-            Tokenization::Crate(tokenizer) => {
-                let encoding = tokenizer.encode_fast(text, false).expect("tokenization failed");
-                self.pool_ids(encoding.get_ids(), max_length, normalize, out)
-            }
+        self.inner
+            .tokenizer
+            .with_ids(text, max_length, |ids| self.pool_ids(ids, max_length, normalize, out))
+    }
+
+    /// The model's tokenizer, which shares its state with the model.
+    pub fn tokenizer(&self) -> StaticTokenizer {
+        StaticTokenizer {
+            inner: Arc::clone(&self.inner.tokenizer),
         }
     }
 
@@ -1336,6 +1489,15 @@ mod tests {
     use tokenizers::{
         PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, pre_tokenizers::whitespace::Whitespace,
     };
+
+    #[test]
+    fn median_token_length_matches_numpy() {
+        assert_eq!(super::median_token_length(["a", "abc", "abcde"].into_iter()), 3);
+        assert_eq!(super::median_token_length(["a", "ab", "abcd", "abcde"].into_iter()), 3);
+        assert_eq!(super::median_token_length(["a", "abcd"].into_iter()), 2);
+        assert_eq!(super::median_token_length(["日本", "語", "日本語"].into_iter()), 2);
+        assert_eq!(super::median_token_length(std::iter::empty()), 1);
+    }
 
     #[test]
     fn decode_token_mapping_supports_i32_and_i64() {

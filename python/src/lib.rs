@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel};
-use ndarray::{Array2, ArrayView, Dimension, Ix1, Ix2};
+use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel, StaticTokenizer};
+use ndarray::{Array1, Array2, ArrayView, Dimension, Ix1, Ix2};
 use numpy::{
     Element, IntoPyArray, PyArray, PyReadonlyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
     PyUntypedArrayMethods,
@@ -333,6 +333,14 @@ impl StaticModel {
         }
     }
 
+    /// The model's tokenizer, which shares its state with the model.
+    #[getter]
+    fn tokenizer(&self) -> PyTokenizer {
+        PyTokenizer {
+            tokenizer: self.model.tokenizer(),
+        }
+    }
+
     /// The embedding dimension.
     #[getter]
     fn dim(&self) -> usize {
@@ -370,6 +378,95 @@ impl StaticModel {
     }
 }
 
+/// The tokenizer of a Model2Vec model, producing the token IDs that the model pools.
+#[pyclass(module = "model2vec_rs", name = "Tokenizer", frozen)]
+struct PyTokenizer {
+    tokenizer: StaticTokenizer,
+}
+
+#[pymethods]
+impl PyTokenizer {
+    /// Load a tokenizer from a `tokenizer.json` string.
+    #[staticmethod]
+    fn from_str(py: Python<'_>, tokenizer: &str) -> PyResult<Self> {
+        let tokenizer = py.detach(|| StaticTokenizer::from_bytes(tokenizer))?;
+        Ok(Self { tokenizer })
+    }
+
+    /// Load a tokenizer from a `tokenizer.json` file.
+    #[staticmethod]
+    fn from_file(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let tokenizer = py.detach(|| StaticTokenizer::from_file(path))?;
+        Ok(Self { tokenizer })
+    }
+
+    /// Tokenize one or more sentences into flat token IDs and offsets.
+    ///
+    /// Sentences are cut to `max_length` tokens. Special tokens and the unk token are left out.
+    ///
+    /// Args:
+    ///     sentences: A single string or a sequence of strings.
+    ///     max_length: Maximum number of tokens per sentence, or None for no limit.
+    ///
+    /// Returns:
+    ///     A tuple `(ids, offsets)` of an int32 array of all token IDs and an int64 array of
+    ///     `len(sentences) + 1` offsets: the IDs of sentence `i` are `ids[offsets[i]:offsets[i + 1]]`.
+    #[pyo3(signature = (sentences, max_length=None))]
+    fn tokenize<'py>(
+        &self,
+        py: Python<'py>,
+        sentences: Sentences,
+        max_length: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let (ids, offsets) = py.detach(|| {
+            let (ids, offsets) = match &sentences {
+                Sentences::Single(sentence) => self.tokenizer.tokenize_flat(std::slice::from_ref(sentence), max_length),
+                Sentences::Many(sentences) => self.tokenizer.tokenize_flat(sentences, max_length),
+            };
+            let ids: Vec<i32> = ids.into_iter().map(|id| id as i32).collect();
+            let offsets: Vec<i64> = offsets.into_iter().map(|offset| offset as i64).collect();
+            (ids, offsets)
+        });
+        Ok((
+            Array1::from_vec(ids).into_pyarray(py).into_any(),
+            Array1::from_vec(offsets).into_pyarray(py).into_any(),
+        ))
+    }
+
+    /// Median char length of the vocabulary's tokens, used to cut sentences to `max_length` before tokenizing.
+    #[getter]
+    fn median_token_length(&self) -> usize {
+        self.tokenizer.median_token_length()
+    }
+
+    /// The ID of the unk token, which is left out of the token IDs, or None if there is none.
+    #[getter]
+    fn unk_token_id(&self) -> Option<usize> {
+        self.tokenizer.unk_token_id()
+    }
+
+    /// One past the largest token ID the tokenizer can produce.
+    #[getter]
+    fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// Which implementation the tokenizer uses: "wordpiece" or "unigram" for the custom WordPiece
+    /// tokenizer or Unigram model, or "tokenizers" for the `tokenizers` crate.
+    #[getter]
+    fn backend(&self) -> &'static str {
+        self.tokenizer.backend().as_str()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Tokenizer(vocab_size={}, backend='{}')",
+            self.tokenizer.vocab_size(),
+            self.tokenizer.backend().as_str()
+        )
+    }
+}
+
 /// Disable parallel encoding in a forked child, whose copy of the thread pool has no threads.
 #[pyfunction]
 fn _disable_parallelism_after_fork() {
@@ -382,6 +479,7 @@ fn _disable_parallelism_after_fork() {
 #[pyo3(name = "model2vec_rs")]
 fn model2vec_rs_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<StaticModel>()?;
+    m.add_class::<PyTokenizer>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     let os = m.py().import("os")?;
     if os.hasattr("register_at_fork")? {
