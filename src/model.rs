@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokenizers::{
     Tokenizer,
@@ -105,7 +105,7 @@ enum Tokenization {
 #[derive(Debug, Clone)]
 struct LoadedTokenizer {
     tokenization: Tokenization,
-    guarded_fallback: Option<Box<GuardedFallback>>,
+    guarded: Option<Arc<GuardedWordPiece>>,
     median_token_length: usize,
     unk_token_id: Option<usize>,
     /// One past the largest token ID the tokenizer can produce.
@@ -113,15 +113,16 @@ struct LoadedTokenizer {
 }
 
 #[derive(Debug, Clone)]
-struct GuardedFallback {
+struct GuardedWordPiece {
+    token_id: u32,
     token: String,
-    backend: Tokenization,
+    fast: OnceLock<Option<Tokenization>>,
 }
 
 impl LoadedTokenizer {
     fn backend_for(&self, text: &str) -> &Tokenization {
-        if let Some(fallback) = &self.guarded_fallback {
-            let token = fallback.token.as_bytes();
+        if let (Some(guard), Tokenization::Crate(tokenizer)) = (&self.guarded, &self.tokenization) {
+            let token = guard.token.as_bytes();
             // For printable ASCII and layout whitespace, BERT normalization
             // can only fold case or replace whitespace. Removed controls or
             // Unicode normalization could otherwise create a match.
@@ -134,8 +135,15 @@ impl LoadedTokenizer {
                         .is_some_and(|s| s.eq_ignore_ascii_case(token))
                 })
             {
-                return &fallback.backend;
+                return &self.tokenization;
             }
+            return guard
+                .fast
+                .get_or_init(|| {
+                    FastWordPiece::build_from_tokenizer(tokenizer, Some(guard.token_id)).map(Tokenization::WordPiece)
+                })
+                .as_ref()
+                .unwrap_or(&self.tokenization);
         }
         &self.tokenization
     }
@@ -146,15 +154,16 @@ impl LoadedTokenizer {
             .map_err(|e| anyhow!("failed to disable truncation: {e}"))?;
         tokenizer.with_padding(None);
         let (median_token_length, unk_token_id, id_bound) = compute_metadata(&tokenizer)?;
-        let mut guarded_fallback = None;
+        let mut guarded = None;
         let tokenization = if let Some(ft) = FastWordPiece::from_tokenizer(&tokenizer) {
             Tokenization::WordPiece(ft)
-        } else if let Some((ft, token)) = FastWordPiece::with_guarded_token(&tokenizer) {
-            guarded_fallback = Some(Box::new(GuardedFallback {
-                token,
-                backend: Tokenization::Crate(tokenizer),
+        } else if let Some((token_id, token)) = FastWordPiece::guarded_token(&tokenizer) {
+            guarded = Some(Arc::new(GuardedWordPiece {
+                token_id,
+                token: token.to_owned(),
+                fast: OnceLock::new(),
             }));
-            Tokenization::WordPiece(ft)
+            Tokenization::Crate(tokenizer)
         } else if let Some(fu) = FastUnigram::from_tokenizer(&tokenizer, unk_token_id) {
             Tokenization::Unigram(tokenizer, fu)
         } else {
@@ -162,7 +171,7 @@ impl LoadedTokenizer {
         };
         Ok(Self {
             tokenization,
-            guarded_fallback,
+            guarded,
             median_token_length,
             unk_token_id,
             id_bound,
@@ -177,7 +186,7 @@ impl LoadedTokenizer {
                 unk_token_id: ft.unk_id().map(|id| id as usize),
                 id_bound: ft.id_bound(),
                 tokenization: Tokenization::WordPiece(ft),
-                guarded_fallback: None,
+                guarded: None,
                 median_token_length,
             });
         }
@@ -1576,6 +1585,27 @@ mod tests {
         let bytes = serde_json::to_vec(&config).unwrap();
         let reference = Tokenizer::from_bytes(&bytes).unwrap();
         let loaded = super::LoadedTokenizer::from_bytes(&bytes).unwrap();
+        let guard = loaded.guarded.as_ref().unwrap();
+        for text in ["中文查询", "  [pAd]  ", "[P\0AD]"] {
+            assert!(matches!(loaded.backend_for(text), Tokenization::Crate(_)));
+            assert!(guard.fast.get().is_none());
+        }
+        // Concurrent first requests must all see the same initialized tokenizer.
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        loaded.backend_for("let item = xs[i];")
+                    })
+                })
+                .collect();
+            let backends: Vec<_> = requests.into_iter().map(|request| request.join().unwrap()).collect();
+            let cached = guard.fast.get().unwrap().as_ref().unwrap();
+            assert!(matches!(cached, Tokenization::WordPiece(_)));
+            assert!(backends.iter().all(|backend| std::ptr::eq(*backend, cached)));
+        });
         for (text, fast) in [
             ("let item = xs[i];", true),
             ("[UNK] [CLS] [SEP]", true),
