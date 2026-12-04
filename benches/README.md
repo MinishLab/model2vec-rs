@@ -90,6 +90,22 @@ default process pool (`use_multiprocessing=True`) only for `all`; pass
 far the Rust embeddings are from the Python ones. Pass `--corpus` and
 `--model` to compare on other data or models.
 
+The README numbers come from
+`uv run scripts/python_compare.py --model minishlab/blink-8m --no-python-multiprocessing`.
+For the int8 bars of the chart, add `--quantize int8`, then pass both
+results to `scripts/speedup_chart.py`. The setup:
+
+- **Corpus:** 28,721 random articles from English Wikipedia: shard [`20231101.en/train-00017-of-00041.parquet`](https://huggingface.co/datasets/wikimedia/wikipedia/blob/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.en/train-00017-of-00041.parquet) of [`wikimedia/wikipedia`](https://huggingface.co/datasets/wikimedia/wikipedia), shuffled with seed 0 and taken until they reach 11M words, joined by blank lines (70.0 MB, SHA-256 `b6535c025aca457f71ef010b7c4d06f54f564981cb6db5683437ccc8e1ae9710`).
+- **Texts:** each of the 666,808 non-empty lines (paragraphs and section headings, 16.5 words and 104 bytes on average) is one text. Every timed pass encodes all of them in a single `encode` call with the default `max_length` of 512.
+- **Hardware:** Apple M3 Pro (12 cores), 18 GB RAM.
+- **Software:** `model2vec-rs` 0.5.1 (release build, Rust 1.99.1); Python 3.14.6 with `model2vec` 0.10.0, `tokenizers` 0.23.3 and `numpy` 2.5.5.
+- **Single thread:** `RAYON_NUM_THREADS=1` and `TOKENIZERS_PARALLELISM=false` for both; Python with `use_multiprocessing=False`.
+- **All cores:** Rust with Rayon parallelism; Python with tokenizer parallelism and `use_multiprocessing=False`. Python's default `use_multiprocessing=True` spreads the texts over a process pool, which makes it slower.
+- **Method:** 5 alternating rounds of Rust and Python processes, 5 timed passes each after one warm-up pass; throughput is the median over the 25 passes.
+- **Model load:** median time over all 10 process launches per side to load the model from the local Hugging Face cache; for Python this includes importing `model2vec`.
+- **Output:** for float32, the Rust and Python embeddings differ by at most 6.0e-8 per value (minimum cosine similarity 0.9999999).
+- **int8:** the model is quantized at load time on both sides, with `quantize_int8` in Rust and `quantize_to="int8"` in Python. Rust keeps one scale per column plus a power-of-two scale per row and Python one scale for the whole table, so the int8 embeddings differ between the two; these bars compare speed only.
+
 ## Int8 models
 
 To benchmark int8 storage, quantize models with Python model2vec and pass
