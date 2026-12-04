@@ -222,7 +222,14 @@ impl FastWordPiece {
             added_tokens.push((t.content, id));
         }
 
-        let median = median_token_length(vocab.keys().map(String::as_str));
+        let median = median_token_length(
+            vocab.keys().map(String::as_str).chain(
+                added_tokens
+                    .iter()
+                    .filter(|(content, _)| !vocab.contains_key(content))
+                    .map(|(content, _)| content.as_str()),
+            ),
+        );
         let ft = Self::assemble(
             &vocab,
             &model.continuing_subword_prefix?,
@@ -1614,7 +1621,7 @@ mod tests {
         let tok = Tokenizer::from_bytes(bytes).expect("load tokenizer");
         let (ft, median) = FastWordPiece::from_json(bytes).expect("WordPiece pipeline");
         assert_eq!(Some(&ft), FastWordPiece::from_tokenizer(&tok).as_ref());
-        let vocab = tok.get_vocab(false);
+        let vocab = tok.get_vocab(true);
         assert_eq!(median, median_token_length(vocab.keys().map(String::as_str)));
     }
 
