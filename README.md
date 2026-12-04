@@ -14,7 +14,7 @@
   <a href="https://github.com/MinishLab/model2vec-rs/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
 </div>
 
-`model2vec-rs` is a Rust implementation of [Model2Vec](https://github.com/MinishLab/model2vec) inference. It loads any Model2Vec model and encodes text roughly 25 to 37 times faster than the Python package, from Rust, the command line or Python. Training and distillation stay in the [Python package](https://github.com/MinishLab/model2vec).
+`model2vec-rs` is a Rust implementation for [Model2Vec](https://github.com/MinishLab/model2vec) inference. It loads any Model2Vec model and encodes text up to 50 times faster than the Python package. It also comes with a CLI and Python bindings, so you can use it directly from Python as well.
 
 ## Quickstart
 
@@ -66,9 +66,32 @@ model2vec-rs encode texts.txt "minishlab/blink-8M" --output embeddings.json
 ## Features
 
 - **Fast**: tokenization and pooling run in parallel with Rayon, and a model loads in about 30 ms.
-- **Int8 models**: f32, f16 and int8 weights are supported. `quantize_int8()` converts an f32 model at load time, which uses a quarter of the memory and encodes faster, with outputs above 0.9997 cosine similarity to the f32 model.
+- **Int8 models**: supports f32, f16 and int8 weights, and `quantize_int8()` turns an f32 model into a 4× smaller, faster one.
 - **Load from anywhere**: from the hub or a path with `from_pretrained`, from in-memory bytes with `from_bytes` (for WASM or embedded models), or without copying from data you already own with `from_owned`, `from_borrowed` and `from_shared`.
-- **Tokenizer access**: `model.tokenizer()` returns the `StaticTokenizer`, which tokenizes and truncates text exactly like the model does.
+
+<details>
+<summary>Loading from bytes and quantizing</summary>
+
+When there is no filesystem (WASM, embedded), load the model files from memory:
+
+```rust
+let model = StaticModel::from_bytes(
+    include_bytes!("path/to/tokenizer.json").as_ref(),
+    include_bytes!("path/to/model.safetensors").as_ref(),
+    include_bytes!("path/to/config.json").as_ref(),
+    None, // normalize: None reads the value from config.json
+)?;
+```
+
+Quantize an f32 model to int8 at load time:
+
+```rust
+let model = StaticModel::from_pretrained("minishlab/blink-8M", None, None, None)?.quantize_int8();
+```
+
+The int8 model keeps one scale per column and a power-of-two scale per row, and its outputs stay above 0.9997 cosine similarity to the f32 model.
+
+</details>
 
 ### Feature flags
 
