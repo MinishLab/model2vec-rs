@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel, StaticTokenizer};
+use model2vec_rs::sparse::{SparseRows, SparseStaticModel as RustSparseStaticModel};
 use ndarray::{Array1, Array2, ArrayView, Dimension, Ix1, Ix2};
 use numpy::{
     Element, IntoPyArray, PyArray, PyReadonlyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
@@ -378,6 +379,222 @@ impl StaticModel {
     }
 }
 
+/// A shared slice of `i32` read as `u32`, which has the same size and alignment.
+struct AsU32(SharedSlice<i32>);
+
+impl AsRef<[u32]> for AsU32 {
+    fn as_ref(&self) -> &[u32] {
+        let data = (*self.0).as_ref();
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), data.len()) }
+    }
+}
+
+type CsrArrays<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+fn index_array<'py, T: Element, U: Copy>(py: Python<'py>, values: Vec<U>, cast: impl Fn(U) -> T) -> Bound<'py, PyAny> {
+    Array1::from_iter(values.into_iter().map(cast))
+        .into_pyarray(py)
+        .into_any()
+}
+
+/// The CSR arrays of `rows`, with int32 indices and indptr when every offset fits in int32, as SciPy builds
+/// them, and int64 for both otherwise, so SciPy can use them without converting either.
+fn csr_arrays(py: Python<'_>, rows: SparseRows) -> CsrArrays<'_> {
+    let data = Array1::from_vec(rows.data).into_pyarray(py).into_any();
+    if rows.indptr.last().is_none_or(|&nnz| i32::try_from(nnz).is_ok()) {
+        (
+            data,
+            index_array(py, rows.indices, |index| index as i32),
+            index_array(py, rows.indptr, |offset| offset as i32),
+        )
+    } else {
+        (
+            data,
+            index_array(py, rows.indices, i64::from),
+            index_array(py, rows.indptr, |offset| offset as i64),
+        )
+    }
+}
+
+#[derive(FromPyObject)]
+enum IndexArray<'py> {
+    I32(PyReadonlyArray1<'py, i32>),
+    I64(PyReadonlyArray1<'py, i64>),
+}
+
+impl IndexArray<'_> {
+    fn to_vec<T: TryFrom<i64>>(&self) -> Option<Vec<T>> {
+        match self {
+            Self::I32(array) => array
+                .as_array()
+                .iter()
+                .map(|&v| T::try_from(i64::from(v)).ok())
+                .collect(),
+            Self::I64(array) => array.as_array().iter().map(|&v| T::try_from(v).ok()).collect(),
+        }
+    }
+}
+
+/// Sparse static model for Model2Vec, which encodes queries and documents into sparse vectors over the tokens
+/// of its vocabulary.
+///
+/// Each token has a sparse code over the tokens of the vocabulary, a row of a square CSR matrix. A document is
+/// the summed codes of its tokens to the power `pool_exponent`, divided by its length to the power
+/// `length_exponent`, and saturated as BM25 does with b = 0. Its length is the sum of its tokens' own code
+/// values. A query token only activates itself: a query is the square root of its token counts, multiplied by
+/// the query weight of each token, which is its own code value to the power `norm_coefficient`, or 0 if that
+/// value is 0.
+#[pyclass(module = "model2vec_rs", name = "SparseStaticModel", frozen)]
+struct SparseStaticModel {
+    model: RustSparseStaticModel,
+    indices: Py<PyAny>,
+    data: Py<PyAny>,
+}
+
+#[pymethods]
+impl SparseStaticModel {
+    /// Build a model from a `tokenizer.json` string and the CSR arrays of its codes.
+    ///
+    /// C-contiguous `indices` and `data` over a read-only buffer (`bytes`, a read-only `mmap`, or the arrays
+    /// of another model) are shared without copying; other arrays are copied.
+    ///
+    /// Args:
+    ///     tokenizer: The `tokenizer.json` content.
+    ///     indptr: The int32 or int64 row offsets of the codes, with one entry more than there are rows.
+    ///     indices: The int32 or int64 column of each value, in a square matrix with a row for every token ID.
+    ///         int64 indices are always copied.
+    ///     data: The finite, non-negative values of the codes.
+    #[staticmethod]
+    fn from_arrays(
+        py: Python<'_>,
+        tokenizer: &str,
+        indptr: IndexArray<'_>,
+        indices: IndexArray<'_>,
+        data: PyReadonlyArray1<'_, f32>,
+    ) -> PyResult<Self> {
+        let indptr: Vec<usize> = indptr
+            .to_vec()
+            .ok_or_else(|| PyValueError::new_err("indptr must be non-negative"))?;
+        let indices: SharedSlice<i32> = match &indices {
+            IndexArray::I32(array) => {
+                if array.as_array().iter().any(|&index| index < 0) {
+                    return Err(PyValueError::new_err("indices must be non-negative"));
+                }
+                shared_slice(array)?
+            }
+            IndexArray::I64(_) => Arc::new(
+                indices
+                    .to_vec::<i32>()
+                    .filter(|indices| indices.iter().all(|&index| index >= 0))
+                    .ok_or_else(|| PyValueError::new_err("indices must be non-negative and fit in int32"))?,
+            ),
+        };
+        let data = shared_slice(&data)?;
+        let indices_view = read_only_view(py, &indices, Ix1((*indices).as_ref().len()))?;
+        let data_view = read_only_view(py, &data, Ix1((*data).as_ref().len()))?;
+        let indices = Arc::new(AsU32(indices)) as SharedSlice<u32>;
+        let model = py.detach(|| {
+            let tokenizer = StaticTokenizer::from_bytes(tokenizer)?;
+            RustSparseStaticModel::from_shared_csr(tokenizer, indptr, indices, data)
+        });
+        Ok(Self {
+            model: model.map_err(|e| PyValueError::new_err(e.to_string()))?,
+            indices: indices_view,
+            data: data_view,
+        })
+    }
+
+    /// The column indices of the codes, as a read-only int32 array over the model's memory.
+    #[getter]
+    fn indices(&self, py: Python<'_>) -> Py<PyAny> {
+        self.indices.clone_ref(py)
+    }
+
+    /// The values of the codes, as a read-only float32 array over the model's memory.
+    #[getter]
+    fn data(&self, py: Python<'_>) -> Py<PyAny> {
+        self.data.clone_ref(py)
+    }
+
+    /// Encode one or more queries into sparse vectors.
+    ///
+    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`.
+    ///
+    /// Returns:
+    ///     A tuple `(data, indices, indptr)` of the arrays of a CSR matrix with a row per sentence and sorted
+    ///     indices. `data` is float32; `indices` and `indptr` are int32, or both int64 if there are more values
+    ///     than int32 can count.
+    #[pyo3(signature = (sentences, max_length=None, *, norm_coefficient))]
+    fn encode_query<'py>(
+        &self,
+        py: Python<'py>,
+        sentences: Sentences,
+        max_length: Option<usize>,
+        norm_coefficient: f64,
+    ) -> PyResult<CsrArrays<'py>> {
+        let rows = py.detach(|| match &sentences {
+            Sentences::Single(sentence) => {
+                self.model
+                    .encode_query(std::slice::from_ref(sentence), max_length, norm_coefficient)
+            }
+            Sentences::Many(sentences) => self.model.encode_query(sentences, max_length, norm_coefficient),
+        });
+        Ok(csr_arrays(py, rows.map_err(|e| PyValueError::new_err(e.to_string()))?))
+    }
+
+    /// Encode one or more documents into sparse vectors.
+    ///
+    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`.
+    ///
+    /// Returns:
+    ///     A tuple `(data, indices, indptr)` of the arrays of a CSR matrix with a row per sentence and sorted
+    ///     indices. `data` is float32; `indices` and `indptr` are int32, or both int64 if there are more values
+    ///     than int32 can count.
+    #[pyo3(signature = (sentences, max_length=None, *, k1, length_exponent, pool_exponent))]
+    fn encode_document<'py>(
+        &self,
+        py: Python<'py>,
+        sentences: Sentences,
+        max_length: Option<usize>,
+        k1: f64,
+        length_exponent: f64,
+        pool_exponent: f64,
+    ) -> PyResult<CsrArrays<'py>> {
+        let rows = py.detach(|| match &sentences {
+            Sentences::Single(sentence) => self.model.encode_document(
+                std::slice::from_ref(sentence),
+                max_length,
+                k1,
+                length_exponent,
+                pool_exponent,
+            ),
+            Sentences::Many(sentences) => {
+                self.model
+                    .encode_document(sentences, max_length, k1, length_exponent, pool_exponent)
+            }
+        });
+        Ok(csr_arrays(py, rows.map_err(|e| PyValueError::new_err(e.to_string()))?))
+    }
+
+    /// The model's tokenizer, which shares its state with the model.
+    #[getter]
+    fn tokenizer(&self) -> PyTokenizer {
+        PyTokenizer {
+            tokenizer: self.model.tokenizer(),
+        }
+    }
+
+    /// The number of rows and columns of the codes.
+    #[getter]
+    fn dim(&self) -> usize {
+        self.model.dim()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("SparseStaticModel(dim={})", self.model.dim())
+    }
+}
+
 /// The tokenizer of a Model2Vec model, producing the token IDs that the model pools.
 #[pyclass(module = "model2vec_rs", name = "Tokenizer", frozen)]
 struct PyTokenizer {
@@ -487,6 +704,7 @@ fn _disable_parallelism_after_fork() {
 fn model2vec_rs_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<StaticModel>()?;
     m.add_class::<PyTokenizer>()?;
+    m.add_class::<SparseStaticModel>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     let os = m.py().import("os")?;
     if os.hasattr("register_at_fork")? {
