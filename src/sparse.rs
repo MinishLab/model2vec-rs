@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::model::{SharedSlice, StaticTokenizer};
+use crate::model::{FlatOutput, SharedSlice, StaticTokenizer, concat_slices};
 
 /// Sparse vectors as the rows of a CSR matrix: row `i` has the columns
 /// `indices[indptr[i]..indptr[i + 1]]`, in increasing order, and the values
@@ -49,11 +49,87 @@ impl std::fmt::Debug for SparseStaticModelInner {
     }
 }
 
+/// The columns and values of encoded rows, appended to as each row is encoded.
+#[derive(Default)]
+struct Columns {
+    indices: Vec<u32>,
+    data: Vec<f32>,
+}
+
+impl Columns {
+    fn push(&mut self, column: u32, value: f32) {
+        self.indices.push(column);
+        self.data.push(value);
+    }
+}
+
+impl FlatOutput for Columns {
+    fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn concat(mut parts: Vec<Self>) -> Self {
+        if parts.len() == 1 {
+            return parts.pop().unwrap_or_default();
+        }
+        Self {
+            indices: concat_slices(&parts.iter().map(|part| part.indices.as_slice()).collect::<Vec<_>>()),
+            data: concat_slices(&parts.iter().map(|part| part.data.as_slice()).collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// Sums of values per column, which hands out its columns in increasing order
+/// and is empty again afterwards. `words` has a bit per column that was added
+/// to, and `blocks` a bit per nonzero word of `words`.
+#[derive(Default)]
+struct ColumnSums {
+    sums: Vec<f32>,
+    words: Vec<u64>,
+    blocks: Vec<u64>,
+}
+
+impl ColumnSums {
+    fn new(dim: usize) -> Self {
+        let words = dim.div_ceil(64);
+        Self {
+            sums: vec![0.0; dim],
+            words: vec![0; words],
+            blocks: vec![0; words.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, column: usize, value: f32) {
+        self.sums[column] += value;
+        self.words[column >> 6] |= 1 << (column & 63);
+        self.blocks[column >> 12] |= 1 << ((column >> 6) & 63);
+    }
+
+    /// Call `f` with each column that was added to and its sum, in increasing
+    /// order of column, and reset them.
+    fn drain(&mut self, mut f: impl FnMut(u32, f32)) {
+        for (b, block) in self.blocks.iter_mut().enumerate() {
+            let mut block_bits = std::mem::take(block);
+            while block_bits != 0 {
+                let w = (b << 6) | block_bits.trailing_zeros() as usize;
+                block_bits &= block_bits - 1;
+                let mut bits = std::mem::take(&mut self.words[w]);
+                while bits != 0 {
+                    let column = (w << 6) | bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    f(column as u32, std::mem::take(&mut self.sums[column]));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scratch {
     tokens: Vec<u32>,
     counts: Vec<(u32, u32)>,
-    pairs: Vec<(u32, f32)>,
+    sums: ColumnSums,
 }
 
 impl SparseStaticModel {
@@ -130,24 +206,25 @@ impl SparseStaticModel {
     ) -> Result<SparseRows> {
         let inner = &*self.inner;
         let norm_coefficient = finite("norm_coefficient", norm_coefficient)?;
-        let (pairs, offsets) =
-            inner
-                .tokenizer
-                .flat_map(sentences, |text, out: &mut Vec<(u32, f32)>, scratch: &mut Scratch| {
-                    scratch.counts.clear();
-                    inner
-                        .tokenizer
-                        .count_into(text, max_length, &mut scratch.tokens, &mut scratch.counts);
-                    for &(id, count) in &scratch.counts {
-                        let own = inner.diagonal[id as usize];
-                        let weight = if own > 0.0 { own.powf(norm_coefficient) } else { 0.0 };
-                        let value = (count as f32).sqrt() * weight;
-                        if value > 0.0 {
-                            out.push((id, value));
-                        }
+        let (columns, offsets) = inner.tokenizer.flat_map(
+            sentences,
+            Scratch::default,
+            |text, out: &mut Columns, scratch: &mut Scratch| {
+                scratch.counts.clear();
+                inner
+                    .tokenizer
+                    .count_into(text, max_length, &mut scratch.tokens, &mut scratch.counts);
+                for &(id, count) in &scratch.counts {
+                    let own = inner.diagonal[id as usize];
+                    let weight = if own > 0.0 { own.powf(norm_coefficient) } else { 0.0 };
+                    let value = (count as f32).sqrt() * weight;
+                    if value > 0.0 {
+                        out.push(id, value);
                     }
-                });
-        Ok(to_rows(pairs, offsets))
+                }
+            },
+        );
+        Ok(to_rows(columns, offsets))
     }
 
     /// Encode documents: the summed codes of their tokens to the power
@@ -172,41 +249,43 @@ impl SparseStaticModel {
         let saturation = finite("k1", f64::from(k1) + 1.0)?;
         let neg_length_exponent = -finite("length_exponent", length_exponent)?;
         let pool_exponent = finite("pool_exponent", pool_exponent)?;
-        let (pairs, offsets) =
-            inner
-                .tokenizer
-                .flat_map(sentences, |text, out: &mut Vec<(u32, f32)>, scratch: &mut Scratch| {
-                    scratch.counts.clear();
-                    scratch.pairs.clear();
-                    inner
-                        .tokenizer
-                        .count_into(text, max_length, &mut scratch.tokens, &mut scratch.counts);
-                    let mut length = 0.0f32;
-                    for &(id, count) in &scratch.counts {
-                        let count = count as f32;
-                        let id = id as usize;
-                        length += count * inner.diagonal[id];
-                        for k in inner.indptr[id]..inner.indptr[id + 1] {
-                            scratch.pairs.push((indices[k], count * data[k]));
-                        }
+        let dim = self.dim();
+        let (columns, offsets) = inner.tokenizer.flat_map(
+            sentences,
+            || Scratch {
+                sums: ColumnSums::new(dim),
+                ..Scratch::default()
+            },
+            |text, out: &mut Columns, scratch: &mut Scratch| {
+                scratch.counts.clear();
+                inner
+                    .tokenizer
+                    .count_into(text, max_length, &mut scratch.tokens, &mut scratch.counts);
+                let mut length = 0.0f32;
+                for &(id, count) in &scratch.counts {
+                    let count = count as f32;
+                    let id = id as usize;
+                    length += count * inner.diagonal[id];
+                    for k in inner.indptr[id]..inner.indptr[id + 1] {
+                        scratch.sums.add(indices[k] as usize, count * data[k]);
                     }
-                    let length_norm = length.max(1.0).powf(neg_length_exponent);
-                    scratch.pairs.sort_unstable_by_key(|&(column, _)| column);
-                    for run in scratch.pairs.chunk_by(|a, b| a.0 == b.0) {
-                        let sum = run.iter().fold(0.0f32, |acc, &(_, value)| acc + value);
-                        if sum <= 0.0 {
-                            continue;
-                        }
-                        let weight = sum.powf(pool_exponent) * length_norm;
-                        if weight > 0.0 {
-                            let value = saturation / (1.0 + k1 / weight);
-                            if value > 0.0 {
-                                out.push((run[0].0, value));
-                            }
+                }
+                let length_norm = length.max(1.0).powf(neg_length_exponent);
+                scratch.sums.drain(|column, sum| {
+                    if sum <= 0.0 {
+                        return;
+                    }
+                    let weight = sum.powf(pool_exponent) * length_norm;
+                    if weight > 0.0 {
+                        let value = saturation / (1.0 + k1 / weight);
+                        if value > 0.0 {
+                            out.push(column, value);
                         }
                     }
                 });
-        Ok(to_rows(pairs, offsets))
+            },
+        );
+        Ok(to_rows(columns, offsets))
     }
 
     /// The tokenizer the model encodes with.
@@ -228,7 +307,49 @@ fn finite(name: &str, value: f64) -> Result<f32> {
     Ok(value32)
 }
 
-fn to_rows(pairs: Vec<(u32, f32)>, indptr: Vec<usize>) -> SparseRows {
-    let (indices, data) = pairs.into_iter().unzip();
-    SparseRows { indptr, indices, data }
+fn to_rows(columns: Columns, indptr: Vec<usize>) -> SparseRows {
+    SparseRows {
+        indptr,
+        indices: columns.indices,
+        data: columns.data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drained(sums: &mut ColumnSums) -> Vec<(u32, f32)> {
+        let mut out = Vec::new();
+        sums.drain(|column, sum| out.push((column, sum)));
+        out
+    }
+
+    #[test]
+    fn column_sums_drain_in_order_and_reset() {
+        let dim = 3 * 4096 + 70;
+        let mut sums = ColumnSums::new(dim);
+        let columns = [dim - 1, 8192, 4095, 4096, 64, 63, 0, 4096, 63];
+        for (i, &column) in columns.iter().enumerate() {
+            sums.add(column, i as f32 + 1.0);
+        }
+        assert_eq!(
+            drained(&mut sums),
+            vec![
+                (0, 7.0),
+                (63, 6.0 + 9.0),
+                (64, 5.0),
+                (4095, 3.0),
+                (4096, 4.0 + 8.0),
+                (8192, 2.0),
+                ((dim - 1) as u32, 1.0)
+            ]
+        );
+        assert!(drained(&mut sums).is_empty());
+        assert!(sums.sums.iter().all(|&sum| sum == 0.0));
+
+        sums.add(5, 0.0);
+        sums.add(6, 2.5);
+        assert_eq!(drained(&mut sums), vec![(5, 0.0), (6, 2.5)]);
+    }
 }
