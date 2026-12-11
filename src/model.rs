@@ -13,7 +13,7 @@ use std::{
 use tokenizers::{
     Tokenizer,
     models::ModelWrapper,
-    parallelism::{MaybeParallelRefIterator, MaybeParallelRefMutIterator},
+    parallelism::{MaybeParallelIterator, MaybeParallelRefIterator, MaybeParallelRefMutIterator},
 };
 
 use crate::fast_unigram::FastUnigram;
@@ -218,6 +218,44 @@ impl TokenizerBackend {
 /// Sentences per parallel task in [`StaticTokenizer::tokenize_flat`].
 const TOKENIZE_CHUNK: usize = 64;
 
+/// The output of [`StaticTokenizer::flat_map`] for one chunk of texts, and the
+/// concatenation of those outputs.
+pub(crate) trait FlatOutput: Default + Send + Sync {
+    /// The number of values, which the offsets of each text count.
+    fn len(&self) -> usize;
+    /// The values of `parts`, one after the other.
+    fn concat(parts: Vec<Self>) -> Self;
+}
+
+impl<T: Copy + Default + Send + Sync> FlatOutput for Vec<T> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    fn concat(mut parts: Vec<Self>) -> Self {
+        if parts.len() == 1 {
+            return parts.pop().unwrap_or_default();
+        }
+        concat_slices(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+}
+
+/// The values of `parts`, one after the other, copied in parallel.
+pub(crate) fn concat_slices<T: Copy + Default + Send + Sync>(parts: &[&[T]]) -> Vec<T> {
+    let mut out = vec![T::default(); parts.iter().map(|part| part.len()).sum()];
+    let mut rest = out.as_mut_slice();
+    let mut copies = Vec::with_capacity(parts.len());
+    for &part in parts {
+        let (head, tail) = rest.split_at_mut(part.len());
+        copies.push((head, part));
+        rest = tail;
+    }
+    copies
+        .into_maybe_par_iter()
+        .for_each(|(head, part)| head.copy_from_slice(part));
+    out
+}
+
 /// The tokenizer of a Model2Vec model, producing the token IDs that the model
 /// pools.
 ///
@@ -276,9 +314,11 @@ impl StaticTokenizer {
         sentences: &[S],
         max_length: Option<usize>,
     ) -> (Vec<u32>, Vec<usize>) {
-        self.flat_map(sentences, |text, ids: &mut Vec<u32>, _: &mut ()| {
-            self.inner.tokenize_into(text, max_length, ids)
-        })
+        self.flat_map(
+            sentences,
+            || (),
+            |text, ids: &mut Vec<u32>, _: &mut ()| self.inner.tokenize_into(text, max_length, ids),
+        )
     }
 
     /// Append the distinct token IDs of one text to `out` in increasing order,
@@ -301,37 +341,38 @@ impl StaticTokenizer {
 
     /// Run `per_text` on each text in parallel chunks, appending to one output
     /// per chunk, and concatenate the outputs with the offsets of each text in
-    /// them. `per_text` also gets scratch state, made once per chunk.
-    pub(crate) fn flat_map<S, T, W, F>(&self, sentences: &[S], per_text: F) -> (Vec<T>, Vec<usize>)
+    /// them. `per_text` also gets scratch state, made by `new_scratch` once per
+    /// parallel task and reused across its chunks.
+    pub(crate) fn flat_map<S, O, W, N, F>(&self, sentences: &[S], new_scratch: N, per_text: F) -> (O, Vec<usize>)
     where
         S: AsRef<str> + Sync,
-        T: Copy + Send,
-        W: Default,
-        F: Fn(&str, &mut Vec<T>, &mut W) + Sync,
+        O: FlatOutput,
+        N: Fn() -> W + Sync,
+        F: Fn(&str, &mut O, &mut W) + Sync,
     {
         let chunks: Vec<&[S]> = sentences.chunks(TOKENIZE_CHUNK).collect();
-        let parts: Vec<(Vec<T>, Vec<usize>)> = chunks
+        let parts: Vec<(O, Vec<usize>)> = chunks
             .maybe_par_iter()
-            .map(|chunk| {
-                let mut out = Vec::new();
-                let mut scratch = W::default();
+            .map_init(&new_scratch, |scratch, chunk| {
+                let mut out = O::default();
                 let mut ends = Vec::with_capacity(chunk.len());
                 for text in chunk.iter() {
-                    per_text(text.as_ref(), &mut out, &mut scratch);
+                    per_text(text.as_ref(), &mut out, scratch);
                     ends.push(out.len());
                 }
                 (out, ends)
             })
             .collect();
-        let mut out = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
         let mut offsets = Vec::with_capacity(sentences.len() + 1);
         offsets.push(0);
+        let mut base = 0;
+        let mut outs = Vec::with_capacity(parts.len());
         for (part, ends) in parts {
-            let base = out.len();
             offsets.extend(ends.into_iter().map(|end| base + end));
-            out.extend_from_slice(&part);
+            base += part.len();
+            outs.push(part);
         }
-        (out, offsets)
+        (O::concat(outs), offsets)
     }
 
     /// Median char length of the vocabulary's tokens. With a `max_length`,

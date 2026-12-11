@@ -143,6 +143,31 @@ fn encode_handles_no_sentences() {
 }
 
 #[test]
+fn encode_many_sentences_matches_encoding_each() {
+    let (model, _) = model();
+    let texts: Vec<String> = (0..200)
+        .map(|i| match i % 3 {
+            0 => texts()[i % 4].clone(),
+            1 => format!("sentence number {i} with words "),
+            _ => String::new(),
+        })
+        .collect();
+    let queries = model.encode_query(&texts, None, 0.5).unwrap();
+    let documents = model.encode_document(&texts, None, 1.2, 0.3, 0.7).unwrap();
+    check_layout(&queries, texts.len());
+    check_layout(&documents, texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let query = model.encode_query(&[text], None, 0.5).unwrap();
+        let document = model.encode_document(&[text], None, 1.2, 0.3, 0.7).unwrap();
+        for (rows, one) in [(&queries, query), (&documents, document)] {
+            let range = rows.indptr[i]..rows.indptr[i + 1];
+            assert_eq!(rows.indices[range.clone()], one.indices[..]);
+            assert_eq!(rows.data[range], one.data[..]);
+        }
+    }
+}
+
+#[test]
 fn from_csr_rejects_invalid_codes() {
     let n = tokenizer().vocab_size();
     let (indptr, indices, data) = codes(n);
