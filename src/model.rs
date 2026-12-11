@@ -276,28 +276,62 @@ impl StaticTokenizer {
         sentences: &[S],
         max_length: Option<usize>,
     ) -> (Vec<u32>, Vec<usize>) {
+        self.flat_map(sentences, |text, ids: &mut Vec<u32>, _: &mut ()| {
+            self.inner.tokenize_into(text, max_length, ids)
+        })
+    }
+
+    /// Append the distinct token IDs of one text to `out` in increasing order,
+    /// each with how often it occurs. `tokens` is a buffer the IDs are first
+    /// tokenized into.
+    pub(crate) fn count_into(
+        &self,
+        text: &str,
+        max_length: Option<usize>,
+        tokens: &mut Vec<u32>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        tokens.clear();
+        self.inner.tokenize_into(text, max_length, tokens);
+        tokens.sort_unstable();
+        for run in tokens.chunk_by(|a, b| a == b) {
+            out.push((run[0], run.len() as u32));
+        }
+    }
+
+    /// Run `per_text` on each text in parallel chunks, appending to one output
+    /// per chunk, and concatenate the outputs with the offsets of each text in
+    /// them. `per_text` also gets scratch state, made once per chunk.
+    pub(crate) fn flat_map<S, T, W, F>(&self, sentences: &[S], per_text: F) -> (Vec<T>, Vec<usize>)
+    where
+        S: AsRef<str> + Sync,
+        T: Copy + Send,
+        W: Default,
+        F: Fn(&str, &mut Vec<T>, &mut W) + Sync,
+    {
         let chunks: Vec<&[S]> = sentences.chunks(TOKENIZE_CHUNK).collect();
-        let parts: Vec<(Vec<u32>, Vec<usize>)> = chunks
+        let parts: Vec<(Vec<T>, Vec<usize>)> = chunks
             .maybe_par_iter()
             .map(|chunk| {
-                let mut ids = Vec::new();
+                let mut out = Vec::new();
+                let mut scratch = W::default();
                 let mut ends = Vec::with_capacity(chunk.len());
                 for text in chunk.iter() {
-                    self.inner.tokenize_into(text.as_ref(), max_length, &mut ids);
-                    ends.push(ids.len());
+                    per_text(text.as_ref(), &mut out, &mut scratch);
+                    ends.push(out.len());
                 }
-                (ids, ends)
+                (out, ends)
             })
             .collect();
-        let mut ids = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
+        let mut out = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
         let mut offsets = Vec::with_capacity(sentences.len() + 1);
         offsets.push(0);
         for (part, ends) in parts {
-            let base = ids.len();
+            let base = out.len();
             offsets.extend(ends.into_iter().map(|end| base + end));
-            ids.extend_from_slice(&part);
+            out.extend_from_slice(&part);
         }
-        (ids, offsets)
+        (out, offsets)
     }
 
     /// Median char length of the vocabulary's tokens. With a `max_length`,

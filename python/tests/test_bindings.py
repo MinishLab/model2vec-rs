@@ -500,6 +500,178 @@ def test_tokenize_no_sentences(tokenizer: model2vec_rs.Tokenizer) -> None:
     assert offsets.tolist() == [0]
 
 
+@pytest.fixture(scope="module")
+def sparse_model(tokenizer: model2vec_rs.Tokenizer) -> tuple[model2vec_rs.SparseStaticModel, np.ndarray]:
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    own = (np.arange(tokenizer.vocab_size) % 5 * 0.5).astype(np.float32)
+    model = model2vec_rs.SparseStaticModel.from_arrays(
+        text, np.arange(len(own) + 1, dtype=np.int64), np.arange(len(own), dtype=np.int32), own
+    )
+    return model, own
+
+
+def _dense(arrays: tuple[np.ndarray, np.ndarray, np.ndarray], dim: int) -> np.ndarray:
+    data, indices, indptr = arrays
+    assert data.dtype == np.float32
+    assert indices.dtype == np.int32
+    assert indptr.dtype == np.int32
+    out = np.zeros((len(indptr) - 1, dim), dtype=np.float32)
+    for i in range(len(indptr) - 1):
+        row = indices[indptr[i] : indptr[i + 1]]
+        assert (np.diff(row) > 0).all()
+        out[i, row] = data[indptr[i] : indptr[i + 1]]
+    return out
+
+
+def test_sparse_encode(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray], tokenizer: model2vec_rs.Tokenizer
+) -> None:
+    model, own = sparse_model
+    sentences = ["hello hello world hello", "", "a longer sentence " * 20]
+    ids, offsets = tokenizer.tokenize(sentences, max_length=16)
+    bag = np.zeros((len(sentences), model.dim), dtype=np.float64)
+    for i in range(len(sentences)):
+        np.add.at(bag[i], ids[offsets[i] : offsets[i + 1]], 1)
+
+    queries = _dense(model.encode_query(sentences, 16, norm_coefficient=0.5), model.dim)
+    assert np.allclose(queries, np.sqrt(bag) * own**0.5, rtol=1e-6)
+
+    k1, length_exponent, pool_exponent = 1.2, 0.3, 0.7
+    documents = _dense(
+        model.encode_document(
+            sentences, 16, k1=k1, length_exponent=length_exponent, pool_exponent=pool_exponent
+        ),
+        model.dim,
+    )
+    weights = (bag * own) ** pool_exponent * np.maximum(bag @ own, 1)[:, None] ** -length_exponent
+    assert np.allclose(documents, weights * (k1 + 1) / (weights + k1), rtol=1e-6)
+
+    single = model.encode_query(sentences[0], 16, norm_coefficient=0.5)
+    assert np.allclose(_dense(single, model.dim), queries[:1])
+    assert model.tokenizer.vocab_size == tokenizer.vocab_size
+    assert repr(model) == f"SparseStaticModel(dim={model.dim})"
+
+
+def test_sparse_rejects_invalid_codes(sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray]) -> None:
+    _, own = sparse_model
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    indptr = np.arange(len(own) + 1, dtype=np.int64)
+    indices = np.arange(len(own), dtype=np.int32)
+    with pytest.raises(ValueError):
+        model2vec_rs.SparseStaticModel.from_arrays(text, indptr, indices, -own - 1)
+    with pytest.raises(ValueError):
+        model2vec_rs.SparseStaticModel.from_arrays(text, indptr[:-1], indices[:-1], own[:-1])
+    with pytest.raises(ValueError):
+        model2vec_rs.SparseStaticModel.from_arrays(text, indptr, -indices - 1, own)
+
+
+@pytest.mark.parametrize("indptr_dtype", [np.int32, np.int64])
+@pytest.mark.parametrize("indices_dtype", [np.int32, np.int64])
+def test_sparse_accepts_index_dtypes(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray], indptr_dtype: type, indices_dtype: type
+) -> None:
+    other, own = sparse_model
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    indptr = np.arange(len(own) + 1, dtype=indptr_dtype)
+    indices = read_only(np.arange(len(own), dtype=indices_dtype))
+
+    model = model2vec_rs.SparseStaticModel.from_arrays(text, indptr, indices, own)
+
+    assert model.indices.dtype == np.int32
+    assert np.shares_memory(model.indices, indices) == (indices_dtype == np.int32)
+    sentences = ["hello hello world hello", "a longer sentence"]
+    for got, want in zip(
+        model.encode_query(sentences, norm_coefficient=0.5), other.encode_query(sentences, norm_coefficient=0.5)
+    ):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_sparse_rejects_out_of_range_int64_indices(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray],
+) -> None:
+    _, own = sparse_model
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    indptr = np.arange(len(own) + 1, dtype=np.int64)
+    for value in (-1, 2**32):
+        indices = np.arange(len(own), dtype=np.int64)
+        indices[0] = value
+        with pytest.raises(ValueError):
+            model2vec_rs.SparseStaticModel.from_arrays(text, indptr, indices, own)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"k1": -0.1, "length_exponent": 0.3, "pool_exponent": 0.7},
+        {"k1": float("nan"), "length_exponent": 0.3, "pool_exponent": 0.7},
+        {"k1": 1e300, "length_exponent": 0.3, "pool_exponent": 0.7},
+        {"k1": 1.2, "length_exponent": float("inf"), "pool_exponent": 0.7},
+        {"k1": 1.2, "length_exponent": 0.3, "pool_exponent": float("nan")},
+    ],
+)
+def test_sparse_rejects_invalid_document_parameters(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray], kwargs: dict[str, float]
+) -> None:
+    model, _ = sparse_model
+    with pytest.raises(ValueError):
+        model.encode_document(["hello world"], **kwargs)
+
+
+def test_sparse_rejects_invalid_query_parameters(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray],
+) -> None:
+    model, _ = sparse_model
+    with pytest.raises(ValueError):
+        model.encode_query(["hello world"], norm_coefficient=float("nan"))
+
+
+@pytest.mark.parametrize("source", ["bytes", "mmap", "model"])
+def test_sparse_shares_read_only_arrays(
+    tmp_path: Path, sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray], source: str
+) -> None:
+    other, own = sparse_model
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    indptr = np.arange(len(own) + 1, dtype=np.int64)
+    if source == "bytes":
+        indices, data = read_only(np.arange(len(own), dtype=np.int32)), read_only(own)
+    elif source == "mmap":
+        indices = mapped(np.arange(len(own), dtype=np.int32), tmp_path / "indices.npy")
+        data = mapped(own, tmp_path / "data.npy")
+    else:
+        indices, data = other.indices, other.data
+
+    model = model2vec_rs.SparseStaticModel.from_arrays(text, indptr, indices, data)
+
+    assert np.shares_memory(model.indices, indices)
+    assert np.shares_memory(model.data, data)
+    del indices, data
+    gc.collect()
+    sentences = ["hello hello world hello", "a longer sentence"]
+    for got, want in zip(
+        model.encode_query(sentences, norm_coefficient=0.5), other.encode_query(sentences, norm_coefficient=0.5)
+    ):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_sparse_copies_writable_arrays(sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray]) -> None:
+    other, own = sparse_model
+    text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
+    indptr = np.arange(len(own) + 1, dtype=np.int64)
+    indices, data = np.arange(len(own), dtype=np.int32), own.copy()
+
+    model = model2vec_rs.SparseStaticModel.from_arrays(text, indptr, indices, data)
+    data[...] = 0
+
+    assert not np.shares_memory(model.indices, indices)
+    assert not np.shares_memory(model.data, data)
+    np.testing.assert_array_equal(model.data, own)
+    for array in (model.indices, model.data):
+        with pytest.raises(ValueError, match="read-only"):
+            array[0] = 0
+        with pytest.raises(ValueError):
+            array.flags.writeable = True
+
+
 def test_tokenizer_loaders_agree(tokenizer: model2vec_rs.Tokenizer, model: StaticModel) -> None:
     text = (FIXTURES / "test-model-float32" / "tokenizer.json").read_text(encoding="utf-8")
     sentences = ["hello world", "another sentence here"]

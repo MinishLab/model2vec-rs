@@ -69,6 +69,70 @@ class StaticModel:
         None if the model has no weights or was loaded with `from_pretrained`.
         """
 
+_CsrArrays = (
+    tuple[npt.NDArray[np.float32], npt.NDArray[np.int32], npt.NDArray[np.int32]]
+    | tuple[npt.NDArray[np.float32], npt.NDArray[np.int64], npt.NDArray[np.int64]]
+)
+
+class SparseStaticModel:
+    """Sparse static model for Model2Vec, which encodes queries and documents into sparse vectors.
+
+    Each token has a sparse code over the tokens of the vocabulary, a row of a square CSR matrix. A document is the
+    summed codes of its tokens to the power `pool_exponent`, divided by its length to the power `length_exponent`,
+    and saturated as BM25 does with b = 0. Its length is the sum of its tokens' own code values. A query token only
+    activates itself: a query is the square root of its token counts, multiplied by the query weight of each token,
+    which is its own code value to the power `norm_coefficient`, or 0 if that value is 0.
+    """
+
+    @staticmethod
+    def from_arrays(
+        tokenizer: str,
+        indptr: npt.NDArray[np.int32] | npt.NDArray[np.int64],
+        indices: npt.NDArray[np.int32] | npt.NDArray[np.int64],
+        data: npt.NDArray[np.float32],
+    ) -> SparseStaticModel:
+        """Build a model from a `tokenizer.json` string and the CSR arrays of its codes.
+
+        The codes are a square matrix with a row for every token ID, with finite, non-negative values.
+        `indptr` and `indices` may be int32 or int64, as SciPy makes them. C-contiguous int32 `indices` and
+        `data` over a read-only buffer (`bytes`, a read-only `mmap`, or the arrays of another model) are shared
+        without copying; other arrays are copied.
+        """
+    def encode_query(
+        self, sentences: str | Sequence[str], max_length: int | None = None, *, norm_coefficient: float
+    ) -> _CsrArrays:
+        """Encode one or more queries into the `(data, indices, indptr)` arrays of a CSR matrix with sorted indices.
+
+        Each sentence is cut and tokenized as in `Tokenizer.tokenize`. `indices` and `indptr` are int32, or both
+        int64 if there are more values than int32 can count.
+        """
+    def encode_document(
+        self,
+        sentences: str | Sequence[str],
+        max_length: int | None = None,
+        *,
+        k1: float,
+        length_exponent: float,
+        pool_exponent: float,
+    ) -> _CsrArrays:
+        """Encode one or more documents into the `(data, indices, indptr)` arrays of a CSR matrix with sorted indices.
+
+        Each sentence is cut and tokenized as in `Tokenizer.tokenize`. `indices` and `indptr` are int32, or both
+        int64 if there are more values than int32 can count.
+        """
+    @property
+    def tokenizer(self) -> Tokenizer:
+        """The model's tokenizer, which shares its state with the model."""
+    @property
+    def dim(self) -> int:
+        """The number of rows and columns of the codes."""
+    @property
+    def indices(self) -> npt.NDArray[np.int32]:
+        """The column indices of the codes, as a read-only array over the model's memory."""
+    @property
+    def data(self) -> npt.NDArray[np.float32]:
+        """The values of the codes, as a read-only array over the model's memory."""
+
 class Tokenizer:
     @staticmethod
     def from_str(tokenizer: str) -> Tokenizer:
