@@ -462,10 +462,10 @@ impl Embeddings {
 }
 
 #[derive(Debug, Clone)]
-struct ModelFiles {
-    tokenizer: PathBuf,
-    model: PathBuf,
-    config: PathBuf,
+pub(crate) struct ModelFiles {
+    pub(crate) tokenizer: PathBuf,
+    pub(crate) model: PathBuf,
+    pub(crate) config: PathBuf,
 }
 
 fn layout_candidates<T: Copy>(base: T, subfolder: T, parent: T) -> [(T, T, &'static str); 4] {
@@ -477,11 +477,11 @@ fn layout_candidates<T: Copy>(base: T, subfolder: T, parent: T) -> [(T, T, &'sta
     ]
 }
 
-fn decode_f32(raw: &[u8]) -> Vec<f32> {
+pub(crate) fn decode_f32(raw: &[u8]) -> Vec<f32> {
     raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
 }
 
-fn decode_f16(raw: &[u8]) -> Vec<f32> {
+pub(crate) fn decode_f16(raw: &[u8]) -> Vec<f32> {
     let raw = raw.as_chunks::<2>().0;
     let mut out = vec![0.0_f32; raw.len()];
     let mut halves = [f16::ZERO; 1024];
@@ -616,16 +616,7 @@ impl StaticModel {
         let cfg: Value = serde_json::from_slice(config_bytes).context("failed to parse config.json")?;
         let cfg_norm = cfg.get("normalize").and_then(Value::as_bool).unwrap_or(true);
         let normalize = normalize.unwrap_or(cfg_norm);
-        let max_length = match cfg.get("max_length") {
-            None => Some(DEFAULT_MAX_LENGTH),
-            Some(Value::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| anyhow!("invalid max_length in config.json: {value}"))?,
-            ),
-        };
+        let max_length = config_max_length(&cfg)?;
 
         // Load the safetensors
         let safet = SafeTensors::deserialize(model_bytes).context("failed to parse safetensors")?;
@@ -1520,7 +1511,21 @@ fn quantize_rows(table: &[f32], dim: usize) -> (Vec<i8>, Vec<f32>) {
     (data, scales)
 }
 
-fn resolve_model_files<P: AsRef<Path>>(
+/// The `max_length` of a config: [`DEFAULT_MAX_LENGTH`] if it has none, and
+/// None if it is null.
+pub(crate) fn config_max_length(cfg: &Value) -> Result<Option<usize>> {
+    match cfg.get("max_length") {
+        None => Ok(Some(DEFAULT_MAX_LENGTH)),
+        Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| anyhow!("invalid max_length in config.json: {value}")),
+    }
+}
+
+pub(crate) fn resolve_model_files<P: AsRef<Path>>(
     repo_or_path: P,
     token: Option<&str>,
     subfolder: Option<&str>,

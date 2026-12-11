@@ -33,3 +33,6 @@ cache-keys = [
     { file = "../Cargo.toml" },
     { file = "../src/**/*.rs" },
 ]
+
+[tool.ruff]
+line-length = 120

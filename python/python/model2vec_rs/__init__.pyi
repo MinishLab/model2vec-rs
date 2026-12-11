@@ -1,6 +1,6 @@
 import os
 from collections.abc import Sequence
-from typing import Literal, overload
+from typing import Literal, TypedDict, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -69,6 +69,13 @@ class StaticModel:
         None if the model has no weights or was loaded with `from_pretrained`.
         """
 
+class _SparseConfig(TypedDict):
+    max_length: int | None
+    k1: float
+    norm_coefficient: float
+    length_exponent: float
+    pool_exponent: float
+
 _CsrArrays = (
     tuple[npt.NDArray[np.float32], npt.NDArray[np.int32], npt.NDArray[np.int32]]
     | tuple[npt.NDArray[np.float32], npt.NDArray[np.int64], npt.NDArray[np.int64]]
@@ -85,6 +92,15 @@ class SparseStaticModel:
     """
 
     @staticmethod
+    def from_pretrained(
+        path: str | os.PathLike[str], token: str | None = None, subfolder: str | None = None
+    ) -> SparseStaticModel:
+        """Load a sparse model from a local folder or the Hugging Face Hub.
+
+        The encoding parameters come from the model's `config.json`, and are the defaults of `encode_query` and
+        `encode_document`.
+        """
+    @staticmethod
     def from_arrays(
         tokenizer: str,
         indptr: npt.NDArray[np.int32] | npt.NDArray[np.int64],
@@ -99,27 +115,42 @@ class SparseStaticModel:
         without copying; other arrays are copied.
         """
     def encode_query(
-        self, sentences: str | Sequence[str], max_length: int | None = None, *, norm_coefficient: float
+        self,
+        sentences: str | Sequence[str],
+        max_length: int | None = ...,
+        *,
+        norm_coefficient: float | None = None,
     ) -> _CsrArrays:
         """Encode one or more queries into the `(data, indices, indptr)` arrays of a CSR matrix with sorted indices.
 
         Each sentence is cut and tokenized as in `Tokenizer.tokenize`. `indices` and `indptr` are int32, or both
         int64 if there are more values than int32 can count.
+
+        Parameters that are not passed come from the model's config, for a model loaded with `from_pretrained`.
+        Otherwise `max_length` is None, for no limit, and `norm_coefficient` must be passed.
         """
     def encode_document(
         self,
         sentences: str | Sequence[str],
-        max_length: int | None = None,
+        max_length: int | None = ...,
         *,
-        k1: float,
-        length_exponent: float,
-        pool_exponent: float,
+        k1: float | None = None,
+        length_exponent: float | None = None,
+        pool_exponent: float | None = None,
     ) -> _CsrArrays:
         """Encode one or more documents into the `(data, indices, indptr)` arrays of a CSR matrix with sorted indices.
 
         Each sentence is cut and tokenized as in `Tokenizer.tokenize`. `indices` and `indptr` are int32, or both
         int64 if there are more values than int32 can count.
+
+        Parameters that are not passed come from the model's config, for a model loaded with `from_pretrained`.
+        Otherwise `max_length` is None, for no limit, and `k1`, `length_exponent` and `pool_exponent` must be
+        passed.
         """
+    @property
+    def config(self) -> _SparseConfig | None:
+        """The encoding parameters from the model's `config.json`, or None if it was not loaded with
+        `from_pretrained`."""
     @property
     def tokenizer(self) -> Tokenizer:
         """The model's tokenizer, which shares its state with the model."""

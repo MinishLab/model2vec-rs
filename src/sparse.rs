@@ -1,8 +1,61 @@
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use safetensors::{SafeTensors, tensor::Dtype};
+use serde_json::Value;
 
-use crate::model::{FlatOutput, SharedSlice, StaticTokenizer, concat_slices};
+use crate::model::{
+    FlatOutput, SharedSlice, StaticTokenizer, concat_slices, config_max_length, decode_f16, decode_f32,
+    resolve_model_files,
+};
+
+/// The pool exponent of a model whose config does not set one, as in model2vec.
+pub const DEFAULT_POOL_EXPONENT: f64 = 0.7;
+
+/// The encoding parameters in the `config.json` of a sparse model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SparseConfig {
+    /// The maximum number of tokens per sentence, or None for no limit.
+    pub max_length: Option<usize>,
+    /// The saturation of document weights.
+    pub k1: f64,
+    /// The power of its own code value that weights a query token.
+    pub norm_coefficient: f64,
+    /// The power of the length each document is divided by.
+    pub length_exponent: f64,
+    /// The power the pooled codes of a document are raised to.
+    pub pool_exponent: f64,
+}
+
+impl SparseConfig {
+    /// Read the parameters from a parsed `config.json`. `max_length` defaults
+    /// to [`crate::model::DEFAULT_MAX_LENGTH`] and `pool_exponent` to
+    /// [`DEFAULT_POOL_EXPONENT`]; the others must be present.
+    pub fn from_json(cfg: &Value) -> Result<Self> {
+        let number = |key: &str| -> Result<Option<f64>> {
+            match cfg.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_f64()
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("invalid {key} in config.json: {value}")),
+            }
+        };
+        let required = |key: &str| number(key)?.ok_or_else(|| anyhow!("config.json has no {key}"));
+        let config = Self {
+            max_length: config_max_length(cfg)?,
+            k1: required("k1")?,
+            norm_coefficient: required("norm_coefficient")?,
+            length_exponent: required("length_exponent")?,
+            pool_exponent: number("pool_exponent")?.unwrap_or(DEFAULT_POOL_EXPONENT),
+        };
+        finite("norm_coefficient", config.norm_coefficient)?;
+        DocumentParams::new(config.k1, config.length_exponent, config.pool_exponent)?;
+        Ok(config)
+    }
+}
 
 /// Sparse vectors as the rows of a CSR matrix: row `i` has the columns
 /// `indices[indptr[i]..indptr[i + 1]]`, in increasing order, and the values
@@ -33,6 +86,7 @@ pub struct SparseStaticModel {
 
 struct SparseStaticModelInner {
     tokenizer: StaticTokenizer,
+    config: Option<SparseConfig>,
     indptr: Vec<usize>,
     indices: SharedSlice<u32>,
     data: SharedSlice<f32>,
@@ -43,6 +97,7 @@ impl std::fmt::Debug for SparseStaticModelInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SparseStaticModelInner")
             .field("tokenizer", &self.tokenizer)
+            .field("config", &self.config)
             .field("dim", &self.diagonal.len())
             .field("nnz", &(*self.data).as_ref().len())
             .finish_non_exhaustive()
@@ -132,7 +187,98 @@ struct Scratch {
     sums: ColumnSums,
 }
 
+/// Validated document parameters, as `f32`.
+struct DocumentParams {
+    k1: f32,
+    saturation: f32,
+    neg_length_exponent: f32,
+    pool_exponent: f32,
+}
+
+impl DocumentParams {
+    fn new(k1: f64, length_exponent: f64, pool_exponent: f64) -> Result<Self> {
+        let k1 = finite("k1", k1)?;
+        if k1 < 0.0 {
+            bail!("k1 must be non-negative, got {k1}");
+        }
+        Ok(Self {
+            k1,
+            saturation: finite("k1", f64::from(k1) + 1.0)?,
+            neg_length_exponent: -finite("length_exponent", length_exponent)?,
+            pool_exponent: finite("pool_exponent", pool_exponent)?,
+        })
+    }
+}
+
 impl SparseStaticModel {
+    /// Load a sparse model from a local folder or the HuggingFace Hub, with its
+    /// encoding parameters from its `config.json`.
+    ///
+    /// # Arguments
+    /// * `repo_or_path` - HuggingFace repo ID or local path to the model folder.
+    /// * `token` - Optional HuggingFace token for authenticated downloads.
+    /// * `subfolder` - Optional subfolder within the repo or path to look for model files.
+    pub fn from_pretrained<P: AsRef<Path>>(
+        repo_or_path: P,
+        token: Option<&str>,
+        subfolder: Option<&str>,
+    ) -> Result<Self> {
+        let files = resolve_model_files(repo_or_path, token, subfolder)?;
+        let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
+        let model_bytes = fs::read(&files.model).context("failed to read model.safetensors")?;
+        let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
+        Self::from_bytes(tokenizer_bytes, model_bytes, config_bytes)
+    }
+
+    /// Load a sparse model from the bytes of its `tokenizer.json`,
+    /// `model.safetensors` and `config.json`. The safetensors file holds the
+    /// codes as the CSR arrays `embeddings.indptr`, `embeddings.indices` and
+    /// `embeddings.data`.
+    pub fn from_bytes<T, M, C>(tokenizer_bytes: T, model_bytes: M, config_bytes: C) -> Result<Self>
+    where
+        T: AsRef<[u8]>,
+        M: AsRef<[u8]>,
+        C: AsRef<[u8]>,
+    {
+        let tokenizer = StaticTokenizer::from_bytes(tokenizer_bytes)?;
+        let model_bytes = model_bytes.as_ref();
+        let tensors = SafeTensors::deserialize(model_bytes).context("failed to parse safetensors")?;
+        let tensor = |name: &str| {
+            tensors
+                .tensor(name)
+                .with_context(|| format!("{name} not found in model.safetensors; is this a dense model?"))
+        };
+        let indptr = tensor("embeddings.indptr")?;
+        let indptr = decode_indices::<usize>("embeddings.indptr", indptr.dtype(), indptr.data())?;
+        let indices = tensor("embeddings.indices")?;
+        let indices = decode_indices::<u32>("embeddings.indices", indices.dtype(), indices.data())?;
+        let data = tensor("embeddings.data")?;
+        let data = match data.dtype() {
+            Dtype::F32 => decode_f32(data.data()),
+            Dtype::F16 => decode_f16(data.data()),
+            Dtype::F64 => data
+                .data()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| f64::from_le_bytes(b) as f32)
+                .collect(),
+            other => bail!("unsupported embeddings.data dtype: {other:?}"),
+        };
+        let (_, metadata) = SafeTensors::read_metadata(model_bytes).context("failed to parse safetensors")?;
+        if let Some(shape) = metadata.metadata().as_ref().and_then(|m| m.get("embeddings.shape")) {
+            let shape: Vec<usize> =
+                serde_json::from_str(shape).with_context(|| format!("invalid embeddings.shape: {shape}"))?;
+            let rows = indptr.len().saturating_sub(1);
+            if shape != [rows, rows] {
+                bail!("embeddings.shape is {shape:?}, but indptr has {rows} rows and the codes must be square");
+            }
+        }
+        let cfg: Value = serde_json::from_slice(config_bytes.as_ref()).context("failed to parse config.json")?;
+        let config = SparseConfig::from_json(&cfg)?;
+        Self::build(tokenizer, Some(config), indptr, Arc::new(indices), Arc::new(data))
+    }
+
     /// Build a model from a tokenizer and the CSR arrays of its codes, a square
     /// matrix with a row for every token ID the tokenizer can produce.
     pub fn from_csr(tokenizer: StaticTokenizer, indptr: Vec<usize>, indices: Vec<u32>, data: Vec<f32>) -> Result<Self> {
@@ -144,6 +290,16 @@ impl SparseStaticModel {
     /// alive for as long as it, or any clone of it, exists.
     pub fn from_shared_csr(
         tokenizer: StaticTokenizer,
+        indptr: Vec<usize>,
+        shared_indices: SharedSlice<u32>,
+        shared_data: SharedSlice<f32>,
+    ) -> Result<Self> {
+        Self::build(tokenizer, None, indptr, shared_indices, shared_data)
+    }
+
+    fn build(
+        tokenizer: StaticTokenizer,
+        config: Option<SparseConfig>,
         indptr: Vec<usize>,
         shared_indices: SharedSlice<u32>,
         shared_data: SharedSlice<f32>,
@@ -187,6 +343,7 @@ impl SparseStaticModel {
         Ok(Self {
             inner: Arc::new(SparseStaticModelInner {
                 tokenizer,
+                config,
                 indptr,
                 indices: shared_indices,
                 data: shared_data,
@@ -242,13 +399,12 @@ impl SparseStaticModel {
         let inner = &*self.inner;
         let indices = (*inner.indices).as_ref();
         let data = (*inner.data).as_ref();
-        let k1 = finite("k1", k1)?;
-        if k1 < 0.0 {
-            bail!("k1 must be non-negative, got {k1}");
-        }
-        let saturation = finite("k1", f64::from(k1) + 1.0)?;
-        let neg_length_exponent = -finite("length_exponent", length_exponent)?;
-        let pool_exponent = finite("pool_exponent", pool_exponent)?;
+        let DocumentParams {
+            k1,
+            saturation,
+            neg_length_exponent,
+            pool_exponent,
+        } = DocumentParams::new(k1, length_exponent, pool_exponent)?;
         let dim = self.dim();
         let (columns, offsets) = inner.tokenizer.flat_map(
             sentences,
@@ -297,6 +453,47 @@ impl SparseStaticModel {
     pub fn dim(&self) -> usize {
         self.inner.diagonal.len()
     }
+
+    /// The encoding parameters from the model's `config.json`, or None if it
+    /// was not loaded with [`SparseStaticModel::from_pretrained`] or
+    /// [`SparseStaticModel::from_bytes`].
+    pub fn config(&self) -> Option<&SparseConfig> {
+        self.inner.config.as_ref()
+    }
+
+    /// The row offsets of the codes.
+    pub fn indptr(&self) -> &[usize] {
+        &self.inner.indptr
+    }
+
+    /// The column indices of the codes.
+    pub fn indices(&self) -> &[u32] {
+        (*self.inner.indices).as_ref()
+    }
+
+    /// The values of the codes.
+    pub fn data(&self) -> &[f32] {
+        (*self.inner.data).as_ref()
+    }
+}
+
+fn decode_indices<T: TryFrom<i64>>(name: &str, dtype: Dtype, raw: &[u8]) -> Result<Vec<T>> {
+    let values: Option<Vec<T>> = match dtype {
+        Dtype::I64 => raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| T::try_from(i64::from_le_bytes(b)).ok())
+            .collect(),
+        Dtype::I32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| T::try_from(i64::from(i32::from_le_bytes(b))).ok())
+            .collect(),
+        other => bail!("unsupported {name} dtype: {other:?}"),
+    };
+    values.ok_or_else(|| anyhow!("{name} has a value out of range"))
 }
 
 fn finite(name: &str, value: f64) -> Result<f32> {

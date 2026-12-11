@@ -538,9 +538,7 @@ def test_sparse_encode(
 
     k1, length_exponent, pool_exponent = 1.2, 0.3, 0.7
     documents = _dense(
-        model.encode_document(
-            sentences, 16, k1=k1, length_exponent=length_exponent, pool_exponent=pool_exponent
-        ),
+        model.encode_document(sentences, 16, k1=k1, length_exponent=length_exponent, pool_exponent=pool_exponent),
         model.dim,
     )
     weights = (bag * own) ** pool_exponent * np.maximum(bag @ own, 1)[:, None] ** -length_exponent
@@ -670,6 +668,101 @@ def test_sparse_copies_writable_arrays(sparse_model: tuple[model2vec_rs.SparseSt
             array[0] = 0
         with pytest.raises(ValueError):
             array.flags.writeable = True
+
+
+def write_sparse_model(folder: Path, own: np.ndarray, config: dict) -> None:
+    folder.mkdir(exist_ok=True)
+    shutil.copy(FIXTURES / "test-model-float32" / "tokenizer.json", folder / "tokenizer.json")
+    (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    arrays = {
+        "embeddings.indptr": np.arange(len(own) + 1, dtype=np.int64),
+        "embeddings.indices": np.arange(len(own), dtype=np.int32),
+        "embeddings.data": own.astype(np.float32),
+    }
+    dtypes = {np.dtype(np.int64): "I64", np.dtype(np.int32): "I32", np.dtype(np.float32): "F32"}
+    header: dict = {"__metadata__": {"embeddings.shape": json.dumps([len(own), len(own)])}}
+    offset = 0
+    for name, array in arrays.items():
+        header[name] = {
+            "dtype": dtypes[array.dtype],
+            "shape": list(array.shape),
+            "data_offsets": [offset, offset + array.nbytes],
+        }
+        offset += array.nbytes
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    with open(folder / "model.safetensors", "wb") as f:
+        f.write(len(encoded).to_bytes(8, "little") + encoded)
+        for array in arrays.values():
+            f.write(array.tobytes())
+
+
+SPARSE_CONFIG = {"max_length": 3, "k1": 1.2, "norm_coefficient": 0.5, "length_exponent": 0.3, "pool_exponent": 0.6}
+SPARSE_TEXTS = ["hello hello world hello", "", "a longer sentence with several words"]
+
+
+def test_sparse_from_pretrained(
+    tmp_path: Path, sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray]
+) -> None:
+    other, own = sparse_model
+    write_sparse_model(tmp_path / "model", own, SPARSE_CONFIG)
+
+    model = model2vec_rs.SparseStaticModel.from_pretrained(tmp_path / "model")
+
+    assert model.config == SPARSE_CONFIG
+    assert other.config is None
+    assert model.dim == other.dim
+    np.testing.assert_array_equal(model.indices, other.indices)
+    np.testing.assert_array_equal(model.data, own)
+    for array in (model.indices, model.data):
+        with pytest.raises(ValueError, match="read-only"):
+            array[0] = 0
+    queries = (model.encode_query(SPARSE_TEXTS), other.encode_query(SPARSE_TEXTS, 3, norm_coefficient=0.5))
+    documents = (
+        model.encode_document(SPARSE_TEXTS),
+        other.encode_document(SPARSE_TEXTS, 3, k1=1.2, length_exponent=0.3, pool_exponent=0.6),
+    )
+    overridden = (
+        model.encode_document(SPARSE_TEXTS, None, k1=2.0),
+        other.encode_document(SPARSE_TEXTS, None, k1=2.0, length_exponent=0.3, pool_exponent=0.6),
+    )
+    for got, want in (queries, documents, overridden):
+        for got_array, want_array in zip(got, want):
+            np.testing.assert_array_equal(got_array, want_array)
+
+
+def test_sparse_from_pretrained_arrays_outlive_model(
+    tmp_path: Path, sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray]
+) -> None:
+    _, own = sparse_model
+    write_sparse_model(tmp_path / "model", own, SPARSE_CONFIG)
+    model = model2vec_rs.SparseStaticModel.from_pretrained(str(tmp_path / "model"))
+    data = model.data
+    del model
+    gc.collect()
+    np.testing.assert_array_equal(data, own)
+
+
+def test_sparse_from_pretrained_rejects_invalid_models(
+    tmp_path: Path, sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray]
+) -> None:
+    _, own = sparse_model
+    config = {key: value for key, value in SPARSE_CONFIG.items() if key != "k1"}
+    write_sparse_model(tmp_path / "model", own, config)
+    with pytest.raises(ValueError, match="k1"):
+        model2vec_rs.SparseStaticModel.from_pretrained(tmp_path / "model")
+    with pytest.raises(ValueError, match="dense"):
+        model2vec_rs.SparseStaticModel.from_pretrained(FIXTURES / "test-model-float32")
+
+
+def test_sparse_from_arrays_requires_parameters(
+    sparse_model: tuple[model2vec_rs.SparseStaticModel, np.ndarray],
+) -> None:
+    model, _ = sparse_model
+    with pytest.raises(ValueError, match="norm_coefficient"):
+        model.encode_query(SPARSE_TEXTS)
+    with pytest.raises(ValueError, match="length_exponent"):
+        model.encode_document(SPARSE_TEXTS, k1=1.2, pool_exponent=0.6)
 
 
 def test_tokenizer_loaders_agree(tokenizer: model2vec_rs.Tokenizer, model: StaticModel) -> None:

@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel, StaticTokenizer};
-use model2vec_rs::sparse::{SparseRows, SparseStaticModel as RustSparseStaticModel};
+use model2vec_rs::sparse::{SparseConfig, SparseRows, SparseStaticModel as RustSparseStaticModel};
 use ndarray::{Array1, Array2, ArrayView, Dimension, Ix1, Ix2};
 use numpy::{
     Element, IntoPyArray, PyArray, PyReadonlyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
@@ -389,7 +389,40 @@ impl AsRef<[u32]> for AsU32 {
     }
 }
 
+/// The column indices of a model's codes, read as `i32`, which keeps the model alive.
+struct ModelIndices(RustSparseStaticModel);
+
+impl AsRef<[i32]> for ModelIndices {
+    fn as_ref(&self) -> &[i32] {
+        let indices = self.0.indices();
+        unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<i32>(), indices.len()) }
+    }
+}
+
+/// The values of a model's codes, which keeps the model alive.
+struct ModelData(RustSparseStaticModel);
+
+impl AsRef<[f32]> for ModelData {
+    fn as_ref(&self) -> &[f32] {
+        self.0.data()
+    }
+}
+
 type CsrArrays<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+/// A parameter passed to an encode method, or else the one in the model's config.
+fn resolve(
+    name: &str,
+    value: Option<f64>,
+    config: Option<&SparseConfig>,
+    field: fn(&SparseConfig) -> f64,
+) -> PyResult<f64> {
+    value.or(config.map(field)).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "`{name}` must be passed for a model that was not loaded with `from_pretrained`"
+        ))
+    })
+}
 
 fn index_array<'py, T: Element, U: Copy>(py: Python<'py>, values: Vec<U>, cast: impl Fn(U) -> T) -> Bound<'py, PyAny> {
     Array1::from_iter(values.into_iter().map(cast))
@@ -453,6 +486,50 @@ struct SparseStaticModel {
 
 #[pymethods]
 impl SparseStaticModel {
+    /// Load a sparse model from a local folder or the Hugging Face Hub, with its encoding parameters from its
+    /// `config.json`.
+    ///
+    /// Args:
+    ///     path: Hugging Face repo id or path to a local model folder, as a string or path-like object.
+    ///     token: Optional Hugging Face token for private models.
+    ///     subfolder: Optional subfolder within the repo or folder.
+    #[staticmethod]
+    #[pyo3(signature = (path, token=None, subfolder=None))]
+    fn from_pretrained(py: Python<'_>, path: PathBuf, token: Option<&str>, subfolder: Option<&str>) -> PyResult<Self> {
+        let model = py
+            .detach(|| RustSparseStaticModel::from_pretrained(path, token, subfolder))
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        if i32::try_from(model.dim()).is_err() {
+            return Err(PyValueError::new_err(
+                "the codes have more columns than int32 can index",
+            ));
+        }
+        let indices = Arc::new(ModelIndices(model.clone())) as SharedSlice<i32>;
+        let data = Arc::new(ModelData(model.clone())) as SharedSlice<f32>;
+        Ok(Self {
+            indices: read_only_view(py, &indices, Ix1(model.indices().len()))?,
+            data: read_only_view(py, &data, Ix1(model.data().len()))?,
+            model,
+        })
+    }
+
+    /// The encoding parameters from the model's `config.json`, as a dict with `max_length`, `k1`,
+    /// `norm_coefficient`, `length_exponent` and `pool_exponent`, or None if the model was not loaded with
+    /// `from_pretrained`.
+    #[getter]
+    fn config<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(config) = self.model.config() else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("max_length", config.max_length)?;
+        dict.set_item("k1", config.k1)?;
+        dict.set_item("norm_coefficient", config.norm_coefficient)?;
+        dict.set_item("length_exponent", config.length_exponent)?;
+        dict.set_item("pool_exponent", config.pool_exponent)?;
+        Ok(Some(dict))
+    }
+
     /// Build a model from a `tokenizer.json` string and the CSR arrays of its codes.
     ///
     /// C-contiguous `indices` and `data` over a read-only buffer (`bytes`, a read-only `mmap`, or the arrays
@@ -518,20 +595,25 @@ impl SparseStaticModel {
 
     /// Encode one or more queries into sparse vectors.
     ///
-    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`.
+    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`. Parameters that are not passed come from
+    /// the model's config, for a model loaded with `from_pretrained`; `max_length` is otherwise None, for no
+    /// limit, and `norm_coefficient` must be passed.
     ///
     /// Returns:
     ///     A tuple `(data, indices, indptr)` of the arrays of a CSR matrix with a row per sentence and sorted
     ///     indices. `data` is float32; `indices` and `indptr` are int32, or both int64 if there are more values
     ///     than int32 can count.
-    #[pyo3(signature = (sentences, max_length=None, *, norm_coefficient))]
+    #[pyo3(signature = (sentences, max_length=MaxLength::Unset, *, norm_coefficient=None))]
     fn encode_query<'py>(
         &self,
         py: Python<'py>,
         sentences: Sentences,
-        max_length: Option<usize>,
-        norm_coefficient: f64,
+        max_length: MaxLength,
+        norm_coefficient: Option<f64>,
     ) -> PyResult<CsrArrays<'py>> {
+        let config = self.model.config();
+        let max_length = max_length.or(config.and_then(|c| c.max_length));
+        let norm_coefficient = resolve("norm_coefficient", norm_coefficient, config, |c| c.norm_coefficient)?;
         let rows = py.detach(|| match &sentences {
             Sentences::Single(sentence) => {
                 self.model
@@ -544,22 +626,29 @@ impl SparseStaticModel {
 
     /// Encode one or more documents into sparse vectors.
     ///
-    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`.
+    /// Each sentence is cut and tokenized as in `Tokenizer.tokenize`. Parameters that are not passed come from
+    /// the model's config, for a model loaded with `from_pretrained`; `max_length` is otherwise None, for no
+    /// limit, and `k1`, `length_exponent` and `pool_exponent` must be passed.
     ///
     /// Returns:
     ///     A tuple `(data, indices, indptr)` of the arrays of a CSR matrix with a row per sentence and sorted
     ///     indices. `data` is float32; `indices` and `indptr` are int32, or both int64 if there are more values
     ///     than int32 can count.
-    #[pyo3(signature = (sentences, max_length=None, *, k1, length_exponent, pool_exponent))]
+    #[pyo3(signature = (sentences, max_length=MaxLength::Unset, *, k1=None, length_exponent=None, pool_exponent=None))]
     fn encode_document<'py>(
         &self,
         py: Python<'py>,
         sentences: Sentences,
-        max_length: Option<usize>,
-        k1: f64,
-        length_exponent: f64,
-        pool_exponent: f64,
+        max_length: MaxLength,
+        k1: Option<f64>,
+        length_exponent: Option<f64>,
+        pool_exponent: Option<f64>,
     ) -> PyResult<CsrArrays<'py>> {
+        let config = self.model.config();
+        let max_length = max_length.or(config.and_then(|c| c.max_length));
+        let k1 = resolve("k1", k1, config, |c| c.k1)?;
+        let length_exponent = resolve("length_exponent", length_exponent, config, |c| c.length_exponent)?;
+        let pool_exponent = resolve("pool_exponent", pool_exponent, config, |c| c.pool_exponent)?;
         let rows = py.detach(|| match &sentences {
             Sentences::Single(sentence) => self.model.encode_document(
                 std::slice::from_ref(sentence),
