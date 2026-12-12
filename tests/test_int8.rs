@@ -118,7 +118,7 @@ impl Case {
                 TensorView::new(Dtype::I64, vec![m.len()], bytes).unwrap(),
             ));
         }
-        let model_bytes = serialize(tensors, &None::<HashMap<String, String>>).expect("serialize safetensors");
+        let model_bytes = serialize(tensors, None::<HashMap<String, String>>).expect("serialize safetensors");
         let config = format!("{{\"normalize\": {}}}", self.normalize);
         StaticModel::from_bytes(&self.tokenizer_json, model_bytes, config, None)
             .unwrap_or_else(|e| panic!("failed to load int8 model for {}: {e}", self.label()))
