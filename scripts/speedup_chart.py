@@ -26,7 +26,9 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 REPO = Path(__file__).resolve().parent.parent
-SURFACE, INK, MUTED, GRID, AXIS = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df", "#b5b4ae"
+SURFACE, INK, MUTED, RULE = "#f2efe7", "#1f2420", "#76756d", "#cbc6b4"
+GREEN, LIGHT_GREEN = "#237a5a", "#9cc3ad"
+SANS, MONO = "Avenir Next", "JetBrains Mono"
 GROUPS = ["Single thread", "All cores", "Model load"]
 
 
@@ -56,53 +58,49 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=REPO / "assets" / "images" / "speedup.png")
     a = p.parse_args()
 
-    series = [("float32", "#2a78d6", *speedups(a.float32)), ("int8", "#eb6834", *speedups(a.int8))]
+    series = [("float32", GREEN, *speedups(a.float32)), ("int8", LIGHT_GREEN, *speedups(a.int8))]
     meta = series[0][2]
 
-    plt.rcParams.update({"font.family": ["Helvetica", "Arial", "DejaVu Sans"], "font.size": 12})
-    fig, ax = plt.subplots(figsize=(9, 5.2), dpi=200)
+    plt.rcParams.update({"font.family": [SANS, "Helvetica", "DejaVu Sans"], "font.size": 12})
+    fig, ax = plt.subplots(figsize=(10, 5.8), dpi=200)
     fig.patch.set_facecolor(SURFACE)
     ax.set_facecolor(SURFACE)
-    height, gap = 0.34, 0.02
+    height, gap = 0.36, 0.06
     for i, (name, color, _, values, notes) in enumerate(series):
         for g, (value, note) in enumerate(zip(values, notes)):
             y = g + (i - 0.5) * (height + gap)
-            ax.barh(y, value, height=height, color=color, label=name if g == 0 else None)
+            ax.barh(y, value, height=height, color=color)
             label = ax.annotate(
-                f"{value:.1f}×", (value, y), xytext=(6, 0), textcoords="offset points",
-                va="center", fontsize=12, fontweight="bold", color=INK,
+                f"{value:.1f}×", (value, y), xytext=(8, 0), textcoords="offset points",
+                va="center", fontsize=13, fontfamily=MONO, fontweight="bold", color=GREEN if i == 0 else INK,
             )
             ax.annotate(
-                note, (1, 0.5), xycoords=label, xytext=(8, 0), textcoords="offset points",
-                va="center", fontsize=10, color=MUTED,
+                f"{name}  {note}", (1, 0.5), xycoords=label, xytext=(10, 0), textcoords="offset points",
+                va="center", fontsize=10.5, color=MUTED,
             )
-    ax.set_yticks(range(len(GROUPS)), GROUPS, fontsize=13, color=INK)
+    ax.set_yticks(range(len(GROUPS)), GROUPS, fontsize=14, fontfamily=MONO, color=INK)
     ax.invert_yaxis()
     top = max(v for *_, values, _ in series for v in values)
-    ax.set_xlim(0, max(40, 5 * -(-(top * 1.3 + 4) // 5)))
-    ax.xaxis.set_major_formatter(lambda x, _: f"{x:.0f}×")
-    ax.tick_params(axis="x", colors=MUTED, length=0)
-    ax.tick_params(axis="y", length=0)
-    ax.grid(axis="x", color=GRID, linewidth=1)
-    ax.set_axisbelow(True)
-    for side in ("top", "right", "bottom"):
+    ax.set_xlim(0, top * 1.55)
+    ax.set_xticks([])
+    ax.tick_params(axis="y", length=0, pad=12)
+    for side in ("top", "right", "bottom", "left"):
         ax.spines[side].set_visible(False)
-    ax.spines["left"].set_color(AXIS)
-    ax.legend(loc="lower right", frameon=False, fontsize=12, labelcolor=INK)
 
     model = meta["model"].split("/")[-1]
     corpus = Path(meta["corpus"]).stem
     words = corpus.removeprefix("wiki-en-")
     size = f" ({int(words) / 1e6:g}M words)" if words.isdigit() else ""
-    fig.text(0.015, 0.95, "model2vec-rs speedup over Python model2vec", fontsize=17, fontweight="bold", color=INK)
+    fig.text(0.05, 0.86, "model2vec-rs speedup over Python model2vec", fontsize=24, fontweight="bold", color=INK)
     fig.text(
-        0.015,
-        0.895,
-        f"{model}, {meta['texts']:,} Wikipedia paragraphs{size}, {a.hardware}. Higher is better; gray labels show Rust vs Python.",
-        fontsize=10,
+        0.05,
+        0.80,
+        f"{model}, {meta['texts']:,} Wikipedia paragraphs{size}, {a.hardware}. Higher is better.",
+        fontsize=12,
         color=MUTED,
     )
-    fig.subplots_adjust(left=0.15, right=0.98, top=0.84, bottom=0.07)
+    fig.add_artist(plt.Line2D([0.05, 0.95], [0.75, 0.75], color=RULE, linewidth=1.5))
+    fig.subplots_adjust(left=0.2, right=0.95, top=0.71, bottom=0.04)
     fig.savefig(a.out, facecolor=SURFACE)
     print(f"wrote {a.out}")
 

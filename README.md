@@ -152,13 +152,15 @@ cargo check --no-default-features --features wasm --target wasm32-unknown-unknow
 
 ## Models
 
-Any Model2Vec model works. These are our best ones, all on the [HuggingFace hub](https://huggingface.co/collections/minishlab/blink):
+Any Model2Vec model works. These are our best ones, all on the HuggingFace hub ([dense](https://huggingface.co/collections/minishlab/blink) and [sparse](https://huggingface.co/collections/minishlab/shimmer)):
 
-| Model                                                                             | Language     | Base model                                                       | Params |
-|-----------------------------------------------------------------------------------|--------------|------------------------------------------------------------------|--------|
-| [blink-8M](https://huggingface.co/minishlab/blink-8M)                             | English      | [bge-base-en-v1.5](https://huggingface.co/BAAI/bge-base-en-v1.5) | 7.7M   |
-| [blink-multilingual-64M](https://huggingface.co/minishlab/blink-multilingual-64M) | Multilingual | [bge-m3](https://huggingface.co/BAAI/bge-m3)                     | 64M    |
-| [blink-code-16M](https://huggingface.co/minishlab/blink-code-16M)                 | Code         | [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)   | 16M    |
+| Model                                                                             | Language     | Base model                                                                        | Params | Task             |
+|-----------------------------------------------------------------------------------|--------------|-----------------------------------------------------------------------------------|--------|------------------|
+| [blink-8M](https://huggingface.co/minishlab/blink-8M)                             | English      | [bge-base-en-v1.5](https://huggingface.co/BAAI/bge-base-en-v1.5)                  | 7.7M   | General          |
+| [blink-multilingual-64M](https://huggingface.co/minishlab/blink-multilingual-64M) | Multilingual | [bge-m3](https://huggingface.co/BAAI/bge-m3)                                      | 64M    | General          |
+| [blink-code-16M](https://huggingface.co/minishlab/blink-code-16M)                 | Code         | [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)                    | 16M    | Code             |
+| [shimmer](https://huggingface.co/minishlab/shimmer)                               | English      | [blink-8M](https://huggingface.co/minishlab/blink-8M)                             | 76k    | Sparse retrieval |
+| [shimmer-multilingual](https://huggingface.co/minishlab/shimmer-multilingual)     | Multilingual | [blink-multilingual-64M](https://huggingface.co/minishlab/blink-multilingual-64M) | 3.0M   | Sparse retrieval |
 
 ## Performance
 
