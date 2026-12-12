@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
-use model2vec_rs::model::{SharedSlice, StaticTokenizer};
-use model2vec_rs::sparse::{SparseRows, SparseStaticModel};
+use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticTokenizer};
+use model2vec_rs::sparse::{DEFAULT_POOL_EXPONENT, SparseConfig, SparseRows, SparseStaticModel};
+use safetensors::tensor::{Dtype, TensorView};
+use serde_json::{Value, json};
 
 const TOKENIZER: &str = "tests/fixtures/test-model-float32/tokenizer.json";
 
@@ -271,4 +275,225 @@ fn debug_does_not_print_codes() {
     let debug = format!("{model:?}");
     assert!(debug.contains(&format!("dim: {}", model.dim())));
     assert!(!debug.contains("0.25"));
+}
+
+fn le_bytes<T, const N: usize>(values: impl IntoIterator<Item = T>, to_bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    values.into_iter().flat_map(to_bytes).collect()
+}
+
+struct Tensors {
+    indptr: (Dtype, Vec<u8>),
+    indices: (Dtype, Vec<u8>),
+    data: (Dtype, Vec<u8>),
+    shape: Option<String>,
+}
+
+impl Tensors {
+    fn new(indptr: &[usize], indices: &[u32], data: &[f32]) -> Self {
+        Self {
+            indptr: (Dtype::I64, le_bytes(indptr.iter().map(|&v| v as i64), i64::to_le_bytes)),
+            indices: (
+                Dtype::I32,
+                le_bytes(indices.iter().map(|&v| v as i32), i32::to_le_bytes),
+            ),
+            data: (Dtype::F32, le_bytes(data.iter().copied(), f32::to_le_bytes)),
+            shape: Some(format!("[{0}, {0}]", indptr.len() - 1)),
+        }
+    }
+}
+
+fn view((dtype, bytes): &(Dtype, Vec<u8>)) -> TensorView<'_> {
+    let width = match dtype {
+        Dtype::I64 | Dtype::F64 => 8,
+        Dtype::F16 => 2,
+        _ => 4,
+    };
+    TensorView::new(*dtype, vec![bytes.len() / width], bytes).unwrap()
+}
+
+fn write_model(dir: &Path, tensors: &Tensors, config: &Value) {
+    std::fs::copy(TOKENIZER, dir.join("tokenizer.json")).unwrap();
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let metadata = tensors
+        .shape
+        .clone()
+        .map(|shape| HashMap::from([("embeddings.shape".to_string(), shape)]));
+    let bytes = safetensors::serialize(
+        [
+            ("embeddings.indptr", view(&tensors.indptr)),
+            ("embeddings.indices", view(&tensors.indices)),
+            ("embeddings.data", view(&tensors.data)),
+        ],
+        &metadata,
+    )
+    .unwrap();
+    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+}
+
+fn full_config() -> Value {
+    json!({"max_length": 16, "k1": 1.2, "norm_coefficient": 0.5, "length_exponent": 0.3, "pool_exponent": 0.6})
+}
+
+#[test]
+fn from_pretrained_matches_from_csr() {
+    let n = tokenizer().vocab_size();
+    let (indptr, indices, data) = codes(n);
+    let expected = SparseStaticModel::from_csr(tokenizer(), indptr.clone(), indices.clone(), data.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), &Tensors::new(&indptr, &indices, &data), &full_config());
+
+    let model = SparseStaticModel::from_pretrained(dir.path(), None, None).unwrap();
+
+    assert_eq!(
+        model.config(),
+        Some(&SparseConfig {
+            max_length: Some(16),
+            k1: 1.2,
+            norm_coefficient: 0.5,
+            length_exponent: 0.3,
+            pool_exponent: 0.6,
+        })
+    );
+    assert_eq!(expected.config(), None);
+    assert_eq!(
+        (model.indptr(), model.indices(), model.data()),
+        (&indptr[..], &indices[..], &data[..])
+    );
+    let texts = texts();
+    assert_eq!(
+        model.encode_query(&texts, Some(16), 0.5).unwrap(),
+        expected.encode_query(&texts, Some(16), 0.5).unwrap()
+    );
+    assert_eq!(
+        model.encode_document(&texts, Some(16), 1.2, 0.3, 0.6).unwrap(),
+        expected.encode_document(&texts, Some(16), 1.2, 0.3, 0.6).unwrap()
+    );
+}
+
+#[test]
+fn from_pretrained_reads_other_dtypes() {
+    let n = tokenizer().vocab_size();
+    let (indptr, indices, data) = codes(n);
+    let mut tensors = Tensors::new(&indptr, &indices, &data);
+    tensors.indptr = (Dtype::I32, le_bytes(indptr.iter().map(|&v| v as i32), i32::to_le_bytes));
+    tensors.indices = (
+        Dtype::I64,
+        le_bytes(indices.iter().map(|&v| v as i64), i64::to_le_bytes),
+    );
+    tensors.shape = None;
+    for (dtype, bytes) in [
+        (
+            Dtype::F16,
+            le_bytes(data.iter().map(|&v| half::f16::from_f32(v)), half::f16::to_le_bytes),
+        ),
+        (
+            Dtype::F64,
+            le_bytes(data.iter().map(|&v| f64::from(v)), f64::to_le_bytes),
+        ),
+    ] {
+        tensors.data = (dtype, bytes);
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), &tensors, &full_config());
+        let model = SparseStaticModel::from_pretrained(dir.path(), None, None).unwrap();
+        assert_eq!(
+            (model.indptr(), model.indices(), model.data()),
+            (&indptr[..], &indices[..], &data[..])
+        );
+    }
+}
+
+#[test]
+fn from_pretrained_config_defaults() {
+    let (indptr, indices, data) = codes(tokenizer().vocab_size());
+    let tensors = Tensors::new(&indptr, &indices, &data);
+    let base = json!({"k1": 1.2, "norm_coefficient": 0.5, "length_exponent": 0.3});
+    let mut no_limit = base.clone();
+    no_limit["max_length"] = Value::Null;
+    for (config, max_length) in [(base, Some(DEFAULT_MAX_LENGTH)), (no_limit, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), &tensors, &config);
+        let model = SparseStaticModel::from_pretrained(dir.path(), None, None).unwrap();
+        let config = model.config().unwrap();
+        assert_eq!(config.max_length, max_length);
+        assert_eq!(config.pool_exponent, DEFAULT_POOL_EXPONENT);
+    }
+}
+
+#[test]
+fn from_pretrained_rejects_invalid_models() {
+    let (indptr, indices, data) = codes(tokenizer().vocab_size());
+    let load = |tensors: &Tensors, config: &Value| {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), tensors, config);
+        SparseStaticModel::from_pretrained(dir.path(), None, None)
+    };
+    let tensors = Tensors::new(&indptr, &indices, &data);
+    assert!(load(&tensors, &full_config()).is_ok());
+    for key in ["k1", "norm_coefficient", "length_exponent"] {
+        let mut config = full_config();
+        config.as_object_mut().unwrap().remove(key);
+        let err = load(&tensors, &config).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+    }
+    for (key, value) in [("k1", json!(-1.0)), ("k1", json!("1.2")), ("max_length", json!(-1))] {
+        let mut config = full_config();
+        config[key] = value;
+        assert!(load(&tensors, &config).is_err());
+    }
+
+    let mut wrong_shape = Tensors::new(&indptr, &indices, &data);
+    wrong_shape.shape = Some(format!("[{}, {}]", indptr.len() - 1, indptr.len()));
+    assert!(load(&wrong_shape, &full_config()).is_err());
+
+    let mut wide = Tensors::new(&indptr, &indices, &data);
+    let mut wide_indices: Vec<i64> = indices.iter().map(|&v| i64::from(v)).collect();
+    wide_indices[0] = 1 << 32;
+    wide.indices = (Dtype::I64, le_bytes(wide_indices, i64::to_le_bytes));
+    assert!(load(&wide, &full_config()).is_err());
+
+    let dense = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-model-float32");
+    let err = SparseStaticModel::from_pretrained(dense, None, None).unwrap_err();
+    assert!(format!("{err:#}").contains("dense"), "{err:#}");
+}
+
+#[test]
+fn from_pretrained_matches_python_model2vec() {
+    let model = SparseStaticModel::from_pretrained("tests/fixtures/test-model-sparse", None, None).unwrap();
+    let config = *model.config().unwrap();
+    assert_eq!(
+        config,
+        SparseConfig {
+            max_length: Some(24),
+            k1: 1.2,
+            norm_coefficient: 1.5,
+            length_exponent: 0.4,
+            pool_exponent: DEFAULT_POOL_EXPONENT,
+        }
+    );
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string("tests/fixtures/sparse_outputs.json").unwrap()).unwrap();
+    let texts: Vec<String> = serde_json::from_value(expected["texts"].clone()).unwrap();
+    let queries = model
+        .encode_query(&texts, config.max_length, config.norm_coefficient)
+        .unwrap();
+    let documents = model
+        .encode_document(
+            &texts,
+            config.max_length,
+            config.k1,
+            config.length_exponent,
+            config.pool_exponent,
+        )
+        .unwrap();
+    for (name, rows) in [("queries", queries), ("documents", documents)] {
+        let want = &expected[name];
+        let indptr: Vec<usize> = serde_json::from_value(want["indptr"].clone()).unwrap();
+        let indices: Vec<u32> = serde_json::from_value(want["indices"].clone()).unwrap();
+        let data: Vec<f32> = serde_json::from_value(want["data"].clone()).unwrap();
+        assert_eq!(rows.indptr, indptr, "{name} indptr");
+        assert_eq!(rows.indices, indices, "{name} indices");
+        for (got, want) in rows.data.iter().zip(&data) {
+            approx::assert_relative_eq!(got, want, max_relative = 1e-5);
+        }
+    }
 }

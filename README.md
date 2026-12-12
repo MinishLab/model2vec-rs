@@ -68,6 +68,7 @@ model2vec-rs encode texts.txt "minishlab/blink-8M" --output embeddings.json
 - **Fast**: tokenization and pooling run in parallel with Rayon, and a model loads in about 30 ms.
 - **Int8 models**: supports f32, f16 and int8 weights, and `quantize_int8()` turns an f32 model into a 4× smaller, faster one.
 - **Load from anywhere**: from the hub or a path with `from_pretrained`, from in-memory bytes with `from_bytes` (for WASM or embedded models), or without copying from data you already own with `from_owned`, `from_borrowed` and `from_shared`.
+- **Sparse models**: `SparseStaticModel` encodes queries and documents into sparse vectors over the vocabulary for lexical retrieval, as with [shimmer](https://huggingface.co/minishlab/shimmer).
 
 <details>
 <summary>Loading from bytes and quantizing</summary>
@@ -92,6 +93,45 @@ let model = StaticModel::from_pretrained("minishlab/blink-8M", None, None, None)
 The int8 model keeps one scale per column and a power-of-two scale per row, and its outputs stay above 0.9997 cosine similarity to the f32 model.
 
 </details>
+
+### Sparse models
+
+Sparse models such as [shimmer](https://huggingface.co/minishlab/shimmer) give every token a sparse code over the vocabulary. A document is the pooled codes of its tokens, normalized by its length and saturated as in BM25. A query only activates its own tokens. Both come out as the rows of a CSR matrix, and the score of a document for a query is the dot product of their rows.
+
+`from_pretrained` loads a sparse model, and its encoding parameters from its `config.json`:
+
+```rust
+use model2vec_rs::sparse::SparseStaticModel;
+
+let model = SparseStaticModel::from_pretrained("minishlab/shimmer", None, None)?;
+let config = model.config().unwrap();
+
+let queries = model.encode_query(&["how fast are static embeddings?"], config.max_length, config.norm_coefficient)?;
+let documents = model.encode_document(
+    &["Static embeddings encode text without a neural network.", "It's dangerous to go alone!"],
+    config.max_length,
+    config.k1,
+    config.length_exponent,
+    config.pool_exponent,
+)?;
+```
+
+`queries` and `documents` are `SparseRows`, with the `indptr`, `indices` and `data` of a CSR matrix. In Python, the parameters default to the ones in the config, and the encoders return `(data, indices, indptr)` tuples that SciPy reads without copying:
+
+```python
+from scipy.sparse import csr_matrix
+from model2vec_rs import SparseStaticModel
+
+model = SparseStaticModel.from_pretrained("minishlab/shimmer")
+
+query = model.encode_query("how fast are static embeddings?")
+documents = model.encode_document(
+    ["Static embeddings encode text without a neural network.", "It's dangerous to go alone!"]
+)
+scores = csr_matrix(documents, shape=(2, model.dim)) @ csr_matrix(query, shape=(1, model.dim)).T
+```
+
+`from_csr` (Rust) and `from_arrays` (Python) build a model from CSR arrays you have already loaded; their encoders then need the parameters passed explicitly.
 
 ### Feature flags
 
