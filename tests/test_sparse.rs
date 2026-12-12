@@ -455,3 +455,45 @@ fn from_pretrained_rejects_invalid_models() {
     let err = SparseStaticModel::from_pretrained(dense, None, None).unwrap_err();
     assert!(format!("{err:#}").contains("dense"), "{err:#}");
 }
+
+#[test]
+fn from_pretrained_matches_python_model2vec() {
+    let model = SparseStaticModel::from_pretrained("tests/fixtures/test-model-sparse", None, None).unwrap();
+    let config = *model.config().unwrap();
+    assert_eq!(
+        config,
+        SparseConfig {
+            max_length: Some(24),
+            k1: 1.2,
+            norm_coefficient: 1.5,
+            length_exponent: 0.4,
+            pool_exponent: DEFAULT_POOL_EXPONENT,
+        }
+    );
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string("tests/fixtures/sparse_outputs.json").unwrap()).unwrap();
+    let texts: Vec<String> = serde_json::from_value(expected["texts"].clone()).unwrap();
+    let queries = model
+        .encode_query(&texts, config.max_length, config.norm_coefficient)
+        .unwrap();
+    let documents = model
+        .encode_document(
+            &texts,
+            config.max_length,
+            config.k1,
+            config.length_exponent,
+            config.pool_exponent,
+        )
+        .unwrap();
+    for (name, rows) in [("queries", queries), ("documents", documents)] {
+        let want = &expected[name];
+        let indptr: Vec<usize> = serde_json::from_value(want["indptr"].clone()).unwrap();
+        let indices: Vec<u32> = serde_json::from_value(want["indices"].clone()).unwrap();
+        let data: Vec<f32> = serde_json::from_value(want["data"].clone()).unwrap();
+        assert_eq!(rows.indptr, indptr, "{name} indptr");
+        assert_eq!(rows.indices, indices, "{name} indices");
+        for (got, want) in rows.data.iter().zip(&data) {
+            approx::assert_relative_eq!(got, want, max_relative = 1e-5);
+        }
+    }
+}

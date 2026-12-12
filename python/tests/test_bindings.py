@@ -792,3 +792,23 @@ def test_tokenize_char_cut_and_special_tokens(tokenizer: model2vec_rs.Tokenizer)
     plain, _ = tokenizer.tokenize("hello")
     assert len(with_special) == len(plain) + 2
     assert with_special[1:-1].tolist() == plain.tolist()
+
+
+def test_sparse_from_pretrained_matches_python_model2vec() -> None:
+    model = model2vec_rs.SparseStaticModel.from_pretrained(FIXTURES / "test-model-sparse")
+    assert model.config == {
+        "max_length": 24,
+        "k1": 1.2,
+        "norm_coefficient": 1.5,
+        "length_exponent": 0.4,
+        "pool_exponent": 0.7,
+    }
+    expected = json.loads((FIXTURES / "sparse_outputs.json").read_text(encoding="utf-8"))
+    texts = expected["texts"]
+    for name, (data, indices, indptr) in [
+        ("queries", model.encode_query(texts)),
+        ("documents", model.encode_document(texts)),
+    ]:
+        np.testing.assert_array_equal(indptr, expected[name]["indptr"])
+        np.testing.assert_array_equal(indices, expected[name]["indices"])
+        np.testing.assert_allclose(data, expected[name]["data"], rtol=1e-5)
