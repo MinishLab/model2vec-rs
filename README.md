@@ -1,5 +1,8 @@
 <div align="center">
-  <img width="35%" alt="Model2Vec Rust logo" src="assets/images/model2vec_rs_logo.png">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MinishLab/model2vec-rs/main/assets/images/model2vec_rs_logo_dark.png">
+    <img width="45%" alt="Model2Vec Rust logo" src="https://raw.githubusercontent.com/MinishLab/model2vec-rs/main/assets/images/model2vec_rs_logo_light.png">
+  </picture>
 </div>
 
 <div align="center">
