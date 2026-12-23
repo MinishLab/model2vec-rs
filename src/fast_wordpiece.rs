@@ -178,8 +178,8 @@ impl FastWordPiece {
     /// Build straight from `tokenizer.json` bytes without constructing a
     /// [`Tokenizer`]. Returns the tokenizer and the median token length, or
     /// `None` for another pipeline, a missing field, an unk token outside the
-    /// vocab, or added tokens that are duplicated or use matching flags not
-    /// implemented here. Only the fields read here are
+    /// vocab, or added tokens that are duplicated, collide on an ID or use
+    /// matching flags not implemented here. Only the fields read here are
     /// validated, so JSON the crate would reject elsewhere may still load.
     pub(crate) fn from_json(bytes: &[u8]) -> Option<(FastWordPiece, usize)> {
         let json: TokenizerJson = serde_json::from_slice(bytes).ok()?;
@@ -197,13 +197,13 @@ impl FastWordPiece {
         let vocab: HashMap<String, u32> = serde_json::from_str(model.vocab?.get()).ok()?;
         let unk_id = *vocab.get(&model.unk_token?)?;
 
-        // IDs follow `AddedVocabulary::add_tokens`: an added token in the vocab
-        // keeps its vocab id; any other gets the vocab size, or one past the
-        // largest added id once that reaches the vocab size.
-        let vocab_size = vocab.len() as u32;
+        // IDs follow `AddedVocabulary::add_tokens` on a fresh tokenizer: an added
+        // token in the vocab keeps its vocab ID; any other takes the next ID,
+        // counted up from the vocab size and advanced only by such tokens.
+        let mut next_id = vocab.len() as u32;
         let mut added_tokens: Vec<(String, u32)> = Vec::with_capacity(json.added_tokens.len());
         let mut seen = HashSet::with_capacity(json.added_tokens.len());
-        let mut max_added: Option<u32> = None;
+        let mut used_ids = HashSet::with_capacity(json.added_tokens.len());
         for t in json.added_tokens {
             if t.content.is_empty() || t.normalized || t.single_word || t.lstrip || t.rstrip {
                 return None;
@@ -213,12 +213,16 @@ impl FastWordPiece {
             }
             let id = match vocab.get(&t.content) {
                 Some(&id) => id,
-                None => match max_added {
-                    Some(max) if max >= vocab_size || vocab_size == 0 => max.checked_add(1)?,
-                    _ => vocab_size,
-                },
+                None => {
+                    let id = next_id;
+                    next_id = next_id.checked_add(1)?;
+                    id
+                }
             };
-            max_added = Some(max_added.map_or(id, |max| max.max(id)));
+            // The crate keeps one added token per ID, so leave a collision to it.
+            if !used_ids.insert(id) {
+                return None;
+            }
             added_tokens.push((t.content, id));
         }
 
@@ -1634,6 +1638,45 @@ mod tests {
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
         assert_json_matches_tokenizer(&std::fs::read(path).expect("read fixture tokenizer"));
+    }
+
+    /// Added-token JSON over a vocab with ID gaps; `[UNK]` is always ID 0.
+    fn sparse_vocab_json(added: [(u32, &str); 2], vocab_id: (&str, u32)) -> String {
+        let added: Vec<serde_json::Value> = added
+            .iter()
+            .map(|&(id, content)| {
+                serde_json::json!({
+                    "id": id, "content": content, "single_word": false, "lstrip": false,
+                    "rstrip": false, "normalized": false, "special": false
+                })
+            })
+            .collect();
+        let mut vocab = serde_json::json!({ "[UNK]": 0 });
+        vocab[vocab_id.0] = vocab_id.1.into();
+        serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added,
+            "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true,
+                           "strip_accents": null, "lowercase": true},
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+                      "max_input_chars_per_word": 100, "vocab": vocab}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn from_json_sparse_vocab_added_ids_match_crate() {
+        let json = sparse_vocab_json([(4, "x"), (2, "<extra>")], ("x", 4));
+        assert_json_matches_tokenizer(json.as_bytes());
+    }
+
+    #[test]
+    fn from_json_declines_added_tokens_that_collide_on_an_id() {
+        // `x` keeps its vocab id 2, and `<extra>` takes the vocab size, also 2.
+        let json = sparse_vocab_json([(2, "x"), (3, "<extra>")], ("x", 2));
+        assert!(FastWordPiece::from_json(json.as_bytes()).is_none());
     }
 
     #[test]
