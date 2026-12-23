@@ -19,13 +19,8 @@ default      = ["onig", "hf-hub"]
 cli          = ["dep:clap"]
 hf-hub       = ["dep:hf-hub", "dep:ureq"]
 local-only   = []
-onig         = ["tokenizers/onig",
-                "tokenizers/progressbar",
-                "tokenizers/esaxx_fast"]
-
-fancy-regex  = ["tokenizers/fancy-regex",
-                "tokenizers/progressbar",
-                "tokenizers/esaxx_fast"]
+onig         = ["tokenizers/onig", "tokenizers/progressbar"]
+fancy-regex  = ["tokenizers/fancy-regex", "tokenizers/progressbar"]
 wasm         = ["local-only",
                 "tokenizers/unstable_wasm"]
 
