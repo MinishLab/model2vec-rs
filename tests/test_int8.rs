@@ -59,7 +59,7 @@ struct Case {
 impl Case {
     fn new(tokenizer_path: &str, dim: usize, weights: bool, mapping: bool, normalize: bool) -> Self {
         let tokenizer_json = fs::read(tokenizer_path).expect("read fixture tokenizer");
-        let vocab = Tokenizer::from_bytes(&tokenizer_json)
+        let vocab = tokenizers::from_bytes(&tokenizer_json)
             .expect("load fixture tokenizer")
             .get_vocab_size(true);
         let mut rng = Rng(0x9E3779B97F4A7C15 ^ (dim as u64) << 4 ^ (weights as u64) << 1 ^ mapping as u64);
@@ -125,7 +125,7 @@ impl Case {
     }
 
     fn tokenizer(&self) -> Tokenizer {
-        Tokenizer::from_bytes(&self.tokenizer_json).expect("load fixture tokenizer")
+        tokenizers::from_bytes(&self.tokenizer_json).expect("load fixture tokenizer")
     }
 
     fn mapping_usize(&self) -> Option<Vec<usize>> {
@@ -287,7 +287,7 @@ fn int8_fixture_matches_widened_f32() {
     assert_eq!(tensor.dtype(), Dtype::I8);
     let [rows, cols]: [usize; 2] = tensor.shape().try_into().unwrap();
     let widened = StaticModel::from_owned(
-        Tokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap(),
+        tokenizers::from_file(format!("{dir}/tokenizer.json")).unwrap(),
         tensor.data().iter().map(|&b| f32::from(b as i8)).collect(),
         rows,
         cols,

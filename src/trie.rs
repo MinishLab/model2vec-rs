@@ -166,12 +166,8 @@ impl DoubleArrayTrie {
         node
     }
 
-    /// Number of slots, including free ones.
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// The token ID `key` spells, or `NONE`.
+    #[cfg(test)]
     pub(crate) fn get(&self, key: &[u8]) -> u32 {
         match self.walk(key) {
             NONE => NONE,

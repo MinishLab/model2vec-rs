@@ -19,13 +19,13 @@ default      = ["onig", "hf-hub"]
 cli          = ["dep:clap"]
 hf-hub       = ["dep:hf-hub", "dep:ureq"]
 local-only   = []
-onig         = ["tokenizers/onig", "tokenizers/progressbar"]
-fancy-regex  = ["tokenizers/fancy-regex", "tokenizers/progressbar"]
-wasm         = ["local-only",
-                "tokenizers/unstable_wasm"]
+onig         = ["tokenizers/regex"]
+fancy-regex  = ["tokenizers/regex"]
+wasm         = ["local-only", "tokenizers/regex"]
 
 [dependencies]
-tokenizers = { version = "0.21", default-features = false }
+tokenizers = { version = "1.0.0", default-features = false, features = ["bpe", "unigram", "wordpiece", "wordlevel", "normalizers", "unicode-scripts", "convert", "serialize"] }
+rayon = "1.10"
 safetensors = "0.5"
 hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optional = true }
 ureq = { version = "2", optional = true }
@@ -38,6 +38,7 @@ unicode-normalization-alignments = "0.1"
 unicode_categories = "0.1"
 
 [dev-dependencies]
+tokenizers = { version = "1.0.0", default-features = false, features = ["parallelism"] }
 approx = "0.5"
 serde_json = "1.0"
 tempfile = "3"
@@ -65,4 +66,8 @@ harness = false
 
 [[bench]]
 name = "python_compare"
+harness = false
+
+[[bench]]
+name = "wordpiece_compare"
 harness = false
