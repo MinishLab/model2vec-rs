@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use half::{f16, slice::HalfFloatSliceExt};
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
 use hf_hub::api::sync::{Api, ApiBuilder, ApiRepo};
+use rayon::prelude::*;
 use safetensors::{SafeTensors, tensor::Dtype};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -10,13 +11,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokenizers::{
-    Tokenizer,
-    models::ModelWrapper,
-    parallelism::{MaybeParallelIterator, MaybeParallelRefIterator, MaybeParallelRefMutIterator},
-};
+use tokenizers::{EncodeOptions, Override, Token, Tokenizer, pipeline::Model};
 
-use crate::fast_unigram::FastUnigram;
 use crate::fast_wordpiece::FastWordPiece;
 
 /// Default `max_length` when a model config does not set one, as in model2vec.
@@ -24,6 +20,7 @@ pub const DEFAULT_MAX_LENGTH: usize = 512;
 
 thread_local! {
     static TOKEN_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static TOKENS: RefCell<Vec<Token>> = const { RefCell::new(Vec::new()) };
     static INT_SUM: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -91,15 +88,31 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Storage<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Tokenization {
     /// Custom IDs-only WordPiece tokenizer, which needs no `Tokenizer`.
     WordPiece(FastWordPiece),
-    /// Custom IDs-only Unigram model on top of the crate's pre-processing.
-    Unigram(Tokenizer, FastUnigram),
-    /// Pipelines neither custom tokenizer reproduces.
+    /// Pipelines the custom tokenizer does not reproduce.
     Crate(Tokenizer),
+}
+
+impl std::fmt::Debug for Tokenization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WordPiece(ft) => f.debug_tuple("WordPiece").field(ft).finish(),
+            Self::Crate(_) => f.debug_tuple("Crate").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Encode options for the crate: no special tokens added, and the
+/// tokenizer's own truncation and padding ignored.
+pub(crate) fn encode_options() -> EncodeOptions {
+    let mut options = EncodeOptions::no_specials();
+    options.truncation = Override::Off;
+    options.padding = Override::Off;
+    options
 }
 
 #[derive(Debug, Clone)]
@@ -112,18 +125,11 @@ struct LoadedTokenizer {
 }
 
 impl LoadedTokenizer {
-    fn from_tokenizer(mut tokenizer: Tokenizer) -> Result<Self> {
-        tokenizer
-            .with_truncation(None)
-            .map_err(|e| anyhow!("failed to disable truncation: {e}"))?;
-        tokenizer.with_padding(None);
+    fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self> {
         let (median_token_length, unk_token_id, id_bound) = compute_metadata(&tokenizer)?;
-        let tokenization = if let Some(ft) = FastWordPiece::from_tokenizer(&tokenizer) {
-            Tokenization::WordPiece(ft)
-        } else if let Some(fu) = FastUnigram::from_tokenizer(&tokenizer, unk_token_id) {
-            Tokenization::Unigram(tokenizer, fu)
-        } else {
-            Tokenization::Crate(tokenizer)
+        let tokenization = match FastWordPiece::from_tokenizer(&tokenizer) {
+            Some(ft) => Tokenization::WordPiece(ft),
+            None => Tokenization::Crate(tokenizer),
         };
         Ok(Self {
             tokenization,
@@ -144,7 +150,7 @@ impl LoadedTokenizer {
                 median_token_length,
             });
         }
-        let tokenizer = Tokenizer::from_bytes(bytes).map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
+        let tokenizer = tokenizers::from_bytes(bytes).map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
         Self::from_tokenizer(tokenizer)
     }
 }
@@ -158,8 +164,8 @@ impl LoadedTokenizer {
     }
 
     /// Truncate and tokenize one text, and call `f` with its token IDs.
-    /// Uses the custom WordPiece tokenizer or Unigram model when the model
-    /// matches that pipeline; other pipelines use the `tokenizers` crate.
+    /// Uses the custom WordPiece tokenizer when the model matches that
+    /// pipeline; other pipelines use the `tokenizers` crate.
     /// The IDs are not yet cut to `max_length` and may contain the unk token.
     #[inline(always)]
     fn with_ids<R>(&self, text: &str, max_length: Option<usize>, f: impl FnOnce(&[u32]) -> R) -> R {
@@ -170,11 +176,17 @@ impl LoadedTokenizer {
                 ft.encode_ids_into(text, ids);
                 f(ids)
             }),
-            Tokenization::Unigram(tokenizer, fu) => f(&fu.encode_ids(tokenizer, text).expect("tokenization failed")),
-            Tokenization::Crate(tokenizer) => f(tokenizer
-                .encode_fast(text, false)
-                .expect("tokenization failed")
-                .get_ids()),
+            Tokenization::Crate(tokenizer) => TOKENS.with_borrow_mut(|tokens| {
+                tokens.clear();
+                tokenizer
+                    .encode_into(text, &encode_options(), tokens)
+                    .expect("tokenization failed");
+                TOKEN_IDS.with_borrow_mut(|ids| {
+                    ids.clear();
+                    ids.extend(tokens.iter().map(|t| t.id()));
+                    f(ids)
+                })
+            }),
         }
     }
 
@@ -198,14 +210,16 @@ impl LoadedTokenizer {
 pub enum TokenizerBackend {
     /// The custom WordPiece tokenizer, which keeps no `tokenizers::Tokenizer`.
     WordPiece,
-    /// The custom Unigram model, on top of the `tokenizers` crate's pre-processing.
+    /// No longer used: Unigram pipelines use the `tokenizers` crate.
+    #[deprecated(since = "0.7.0", note = "Unigram pipelines use `TokenizerBackend::Tokenizers`")]
     Unigram,
-    /// The `tokenizers` crate, for pipelines neither custom tokenizer reproduces.
+    /// The `tokenizers` crate, for pipelines the custom tokenizer does not reproduce.
     Tokenizers,
 }
 
 impl TokenizerBackend {
     /// The backend's name: `"wordpiece"`, `"unigram"` or `"tokenizers"`.
+    #[allow(deprecated)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WordPiece => "wordpiece",
@@ -251,7 +265,7 @@ pub(crate) fn concat_slices<T: Copy + Default + Send + Sync>(parts: &[&[T]]) -> 
         rest = tail;
     }
     copies
-        .into_maybe_par_iter()
+        .into_par_iter()
         .for_each(|(head, part)| head.copy_from_slice(part));
     out
 }
@@ -288,7 +302,7 @@ impl StaticTokenizer {
         Self::from_bytes(fs::read(path).context("failed to read tokenizer.json")?)
     }
 
-    /// Wrap a deserialized tokenizer. Its truncation and padding are ignored.
+    /// Wrap a loaded tokenizer. Its truncation and padding are ignored.
     pub fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(LoadedTokenizer::from_tokenizer(tokenizer)?),
@@ -352,7 +366,7 @@ impl StaticTokenizer {
     {
         let chunks: Vec<&[S]> = sentences.chunks(TOKENIZE_CHUNK).collect();
         let parts: Vec<(O, Vec<usize>)> = chunks
-            .maybe_par_iter()
+            .par_iter()
             .map_init(&new_scratch, |scratch, chunk| {
                 let mut out = O::default();
                 let mut ends = Vec::with_capacity(chunk.len());
@@ -395,7 +409,6 @@ impl StaticTokenizer {
     pub fn backend(&self) -> TokenizerBackend {
         match self.inner.tokenization {
             Tokenization::WordPiece(_) => TokenizerBackend::WordPiece,
-            Tokenization::Unigram(..) => TokenizerBackend::Unigram,
             Tokenization::Crate(_) => TokenizerBackend::Tokenizers,
         }
     }
@@ -416,13 +429,14 @@ pub(crate) fn median_token_length<'a>(tokens: impl Iterator<Item = &'a str>) -> 
 
 /// Compute median token length, unk_token_id and one past the largest token ID from tokenizer.
 fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usize)> {
-    let vocab = tokenizer.get_vocab(false);
-    let median_token_length = median_token_length(tokenizer.get_vocab(true).keys().map(String::as_str));
+    let vocab: Vec<(String, u32)> = tokenizer.get_vocab(true).collect();
+    let median_token_length = median_token_length(vocab.iter().map(|(token, _)| token.as_str()));
     let id_bound = vocab
-        .values()
-        .chain(tokenizer.get_added_vocabulary().get_added_tokens_decoder().keys())
+        .iter()
+        .map(|&(_, id)| id)
+        .chain(tokenizer.get_vocab(false).map(|(_, id)| id))
         .max()
-        .map_or(0, |&id| id as usize + 1);
+        .map_or(0, |id| id as usize + 1);
 
     let lookup = |tok: &str| {
         tokenizer
@@ -431,15 +445,15 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
             .ok_or_else(|| anyhow!("unk_token '{tok}' not found in vocabulary"))
     };
     let unk_token_id = match tokenizer.get_model() {
-        ModelWrapper::BPE(model) => model.unk_token.as_deref().map(lookup).transpose()?,
-        ModelWrapper::WordPiece(model) => Some(lookup(&model.unk_token)?),
-        ModelWrapper::WordLevel(model) => Some(lookup(&model.unk_token)?),
-        // `tokenizers` keeps Unigram's `unk_id` private, so read it from the serialized model.
-        ModelWrapper::Unigram(model) => serde_json::to_value(model)
-            .context("failed to serialize unigram model")?
-            .get("unk_id")
-            .and_then(Value::as_u64)
-            .map(|id| id as usize),
+        Model::BPE(_) => {
+            let json = tokenizers::to_json(tokenizer).map_err(|e| anyhow!("failed to serialize tokenizer: {e}"))?;
+            let json: Value = serde_json::from_str(&json).context("failed to parse serialized tokenizer")?;
+            json["model"]["unk_token"].as_str().map(lookup).transpose()?
+        }
+        Model::WordPiece(model) => model.unk_token().map(lookup).transpose()?,
+        Model::WordLevel(model) => Some(lookup(model.unk_token())?),
+        Model::Unigram(model) => model.unk_id().map(|id| id as usize),
+        _ => None,
     };
 
     Ok((median_token_length, unk_token_id, id_bound))
@@ -1001,7 +1015,7 @@ impl StaticModel {
         let mut embeddings = Vec::with_capacity(sentences.len());
         for batch in sentences.chunks(batch_size) {
             let pooled: Vec<Vec<f32>> = batch
-                .maybe_par_iter()
+                .par_iter()
                 .map(|text| self.encode_one(text, max_length, normalize))
                 .collect();
             embeddings.extend(pooled);
@@ -1035,7 +1049,7 @@ impl StaticModel {
         let normalize = normalize.unwrap_or(self.inner.normalize);
         let mut out = vec![0.0_f32; sentences.len() * dim];
         let mut jobs: Vec<(&str, &mut [f32])> = sentences.iter().map(String::as_str).zip(out.chunks_mut(dim)).collect();
-        jobs.maybe_par_iter_mut()
+        jobs.par_iter_mut()
             .for_each(|(text, row)| self.encode_into(text, max_length, normalize, row));
         out
     }
@@ -1069,8 +1083,8 @@ impl StaticModel {
     }
 
     /// Truncate, tokenize and pool one text.
-    /// Uses the custom WordPiece tokenizer or Unigram model when the model
-    /// matches that pipeline; other pipelines use the `tokenizers` crate.
+    /// Uses the custom WordPiece tokenizer when the model matches that
+    /// pipeline; other pipelines use the `tokenizers` crate.
     fn encode_one(&self, text: &str, max_length: Option<usize>, normalize: bool) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.inner.dim];
         self.encode_into(text, max_length, normalize, &mut out);
@@ -1580,9 +1594,6 @@ mod tests {
     use super::{Embeddings, SharedSlice, StaticModel, Storage, Tokenization, decode_token_mapping};
     use safetensors::tensor::Dtype;
     use std::sync::Arc;
-    use tokenizers::{
-        PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, pre_tokenizers::whitespace::Whitespace,
-    };
 
     #[test]
     fn median_token_length_matches_numpy() {
@@ -1629,7 +1640,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-float32/tokenizer.json"
         );
-        let tokenizer = Tokenizer::from_file(path).unwrap();
+        let tokenizer = tokenizers::from_file(path).unwrap();
         let rows = tokenizer.get_vocab_size(true);
         let table: Arc<Vec<f32>> = Arc::new((0..rows * 4).map(|i| i as f32).collect());
         let weights: Arc<Vec<f32>> = Arc::new(vec![1.0; rows]);
@@ -1659,7 +1670,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-float32/tokenizer.json"
         );
-        let tokenizer = Tokenizer::from_file(path).unwrap();
+        let tokenizer = tokenizers::from_file(path).unwrap();
         let vocab = tokenizer.get_vocab_size(true);
         let mut state = 0x9E3779B97F4A7C15_u64 ^ dim as u64;
         let mut next = move || {
@@ -1762,7 +1773,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-float32/tokenizer.json"
         );
-        let tokenizer = Tokenizer::from_file(path).unwrap();
+        let tokenizer = tokenizers::from_file(path).unwrap();
         let rows = tokenizer.get_vocab_size(true);
         let model = StaticModel::from_owned_i8(tokenizer, vec![-128; rows * 2], rows, 2, false, None, None).unwrap();
         let unk = model.inner.tokenizer.unk_token_id;
@@ -1791,19 +1802,18 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let mut plain = Tokenizer::from_file(path).unwrap();
-        plain.with_pre_tokenizer(Some(Whitespace {}));
-        let mut configured = plain.clone();
-        configured
-            .with_truncation(Some(TruncationParams {
-                max_length: 2,
-                ..Default::default()
-            }))
-            .unwrap();
-        configured.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::Fixed(64),
-            ..Default::default()
-        }));
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        json["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        let plain = tokenizers::from_str(&json.to_string()).unwrap();
+        json["truncation"] = serde_json::json!({
+            "direction": "Right", "max_length": 2, "strategy": "LongestFirst", "stride": 0,
+        });
+        json["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 64}, "direction": "Right", "pad_to_multiple_of": null,
+            "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]",
+        });
+        let configured = tokenizers::from_str(&json.to_string()).unwrap();
+        assert!(configured.get_truncation().is_some() && configured.get_padding().is_some());
 
         let rows = plain.get_vocab_size(false);
         let embeddings: Vec<f32> = (0..rows * 2).map(|i| (i % 97) as f32).collect();
@@ -1824,7 +1834,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let tok = Tokenizer::from_file(path).unwrap();
+        let tok = tokenizers::from_file(path).unwrap();
         assert!(StaticModel::from_owned(tok, Vec::new(), usize::MAX / 2 + 1, 2, false, None, None).is_err());
     }
 
@@ -1834,7 +1844,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-float32/tokenizer.json"
         );
-        let tok = Tokenizer::from_file(path).unwrap();
+        let tok = tokenizers::from_file(path).unwrap();
         let vocab = tok.get_vocab_size(true);
         let build = |rows: usize, mapping: Option<Vec<usize>>| {
             StaticModel::from_owned(tok.clone(), vec![0.0; rows * 2], rows, 2, false, None, mapping)

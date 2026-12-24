@@ -238,9 +238,7 @@ fn test_invalid_max_length_in_config_is_rejected() {
 /// Models built from arrays default to 512 tokens, and `with_max_length` changes the default
 #[test]
 fn test_with_max_length() {
-    use tokenizers::Tokenizer;
-
-    let tokenizer = Tokenizer::from_file("tests/fixtures/test-model-float32/tokenizer.json").unwrap();
+    let tokenizer = tokenizers::from_file("tests/fixtures/test-model-float32/tokenizer.json").unwrap();
     let rows = tokenizer.get_vocab_size(true);
     let embeddings: Vec<f32> = (0..rows * 2).map(|i| (i % 97) as f32).collect();
     let model = StaticModel::from_owned(tokenizer, embeddings, rows, 2, false, None, None).unwrap();
@@ -274,10 +272,8 @@ fn test_load_invalid_path_error() {
 #[test]
 fn test_from_borrowed() {
     use safetensors::SafeTensors;
-    use tokenizers::Tokenizer;
-
     let path = "tests/fixtures/test-model-float32";
-    let tokenizer = Tokenizer::from_file(format!("{path}/tokenizer.json")).unwrap();
+    let tokenizer = tokenizers::from_file(format!("{path}/tokenizer.json")).unwrap();
     let bytes = fs::read(format!("{path}/model.safetensors")).unwrap();
     let tensors = SafeTensors::deserialize(&bytes).unwrap();
     let tensor = tensors.tensor("embeddings").unwrap();
@@ -346,21 +342,22 @@ fn test_from_pretrained_remote_disallowed_by_local_only_feature() {
 /// Unigram tokenizers store `unk_id` instead of `unk_token`; the unknown token must still be dropped.
 #[test]
 fn test_unigram_unknown_token_is_not_pooled() {
-    use tokenizers::{Tokenizer, models::unigram::Unigram};
-
-    let vocab = [("<unk>", 0.0), ("a", -1.0), ("b", -1.0)];
-    let unigram = Unigram::from(vocab.map(|(t, s)| (t.to_string(), s)).to_vec(), Some(0), false).unwrap();
+    let json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "Unigram", "unk_id": 0, "byte_fallback": false,
+                  "vocab": [["<unk>", 0.0], ["a", -1.0], ["b", -1.0]]},
+    });
+    let unigram = tokenizers::from_str(&json.to_string()).unwrap();
     let embeddings = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let model = StaticModel::from_owned(Tokenizer::new(unigram), embeddings, 3, 2, false, None, None).unwrap();
+    let model = StaticModel::from_owned(unigram, embeddings, 3, 2, false, None, None).unwrap();
 
     assert_eq!(model.encode_single("axb"), model.encode_single("ab"));
 }
 
 #[test]
 fn test_zero_dim_model_is_rejected() {
-    use tokenizers::Tokenizer;
-
-    let tokenizer = Tokenizer::from_file("tests/fixtures/test-model-float32/tokenizer.json").unwrap();
+    let tokenizer = tokenizers::from_file("tests/fixtures/test-model-float32/tokenizer.json").unwrap();
     let rows = tokenizer.get_vocab_size(true);
     let result = StaticModel::from_owned(tokenizer, Vec::new(), rows, 0, true, None, None);
     let msg = result.err().unwrap().to_string();

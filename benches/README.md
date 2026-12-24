@@ -30,7 +30,7 @@ samples are written to `target/bench-compare/results-*.json`.
 Configurations are the product of `--models`, `--workloads` (`queries`:
 8-word texts, `docs`: 256-word texts from `big.txt`), `--modes` (`batch`:
 `encode`, `single`: `encode_single` in a loop) and `--threads` (`all`, or a
-count; `1` also disables tokenizer parallelism). The full default run takes
+count). The full default run takes
 about 35 minutes, most of it on the two Unigram models, whose tokenization
 is far slower than pooling; pass `--models` to restrict it.
 
