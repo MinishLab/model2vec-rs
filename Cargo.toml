@@ -37,6 +37,10 @@ half = "2.0"
 unicode-normalization-alignments = "0.1"
 unicode_categories = "0.1"
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
 [dev-dependencies]
 tokenizers = { version = "1.0.0", default-features = false, features = ["parallelism"] }
 approx = "0.5"
