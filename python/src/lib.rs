@@ -1,6 +1,7 @@
 use std::any::Any;
-use std::cell::RefCell;
 use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel, StaticTokenizer};
@@ -19,9 +20,35 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 /// The id of the process that imported the module.
 static IMPORT_PID: OnceLock<u32> = OnceLock::new();
 
-thread_local! {
-    /// A thread pool built in this forked child, and the child's process id.
-    static CHILD_POOL: RefCell<Option<(u32, Arc<ThreadPool>)>> = const { RefCell::new(None) };
+/// A thread pool built in a forked child, and the child's process id.
+struct ChildPool {
+    pid: u32,
+    pool: ThreadPool,
+}
+
+/// The pool of the latest process to build one. Pools are never freed, so a
+/// pointer loaded from here stays valid.
+static CHILD_POOL: AtomicPtr<ChildPool> = AtomicPtr::new(ptr::null_mut());
+
+/// The pool of the forked child `pid`, shared by all its threads.
+fn child_pool(pid: u32) -> &'static ThreadPool {
+    loop {
+        let current = CHILD_POOL.load(Ordering::Acquire);
+        // SAFETY: non-null pointers in `CHILD_POOL` come from `Box::into_raw` and are never freed.
+        if let Some(child) = unsafe { current.as_ref() }
+            && child.pid == pid
+        {
+            return &child.pool;
+        }
+        let pool = ThreadPoolBuilder::new().build().expect("failed to build thread pool");
+        let fresh = Box::into_raw(Box::new(ChildPool { pid, pool }));
+        match CHILD_POOL.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` is now in `CHILD_POOL`, which never frees it.
+            Ok(_) => return unsafe { &(*fresh).pool },
+            // SAFETY: `fresh` was never published, so no other reference to it exists.
+            Err(_) => drop(unsafe { Box::from_raw(fresh) }),
+        }
+    }
 }
 
 /// Run `f` without the GIL. In a forked child, whose copy of rayon's global
@@ -32,17 +59,7 @@ fn detach<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
         if IMPORT_PID.get().is_none_or(|&import_pid| import_pid == pid) {
             return f();
         }
-        let pool = CHILD_POOL.with_borrow_mut(|slot| match slot {
-            Some((owner, pool)) if *owner == pid => pool.clone(),
-            _ => {
-                let pool = Arc::new(ThreadPoolBuilder::new().build().expect("failed to build thread pool"));
-                if let Some(stale) = slot.replace((pid, pool.clone())) {
-                    std::mem::forget(stale);
-                }
-                pool
-            }
-        });
-        pool.install(f)
+        child_pool(pid).install(f)
     })
 }
 

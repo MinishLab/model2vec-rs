@@ -91,6 +91,30 @@ def test_encode_after_fork(model: StaticModel) -> None:
     encode_batch(model)
 
 
+def encode_from_threads(model: StaticModel, expected: np.ndarray) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    texts = ["hello world", "the quick brown fox"] * 500
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _: model.encode(texts), range(32)))
+    for result in results:
+        np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is not available on Windows")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_encode_from_threads_after_fork(model: StaticModel) -> None:
+    expected = model.encode(["hello world", "the quick brown fox"] * 500)
+    process = multiprocessing.get_context("fork").Process(target=encode_from_threads, args=(model, expected))
+    process.start()
+    process.join(timeout=60)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail("encode from threads hung in a forked child")
+    assert process.exitcode == 0
+
+
 def test_normalize_override() -> None:
     model = StaticModel.from_pretrained(str(FIXTURES / "test-model-float32"), normalize=True)
     np.testing.assert_allclose(np.linalg.norm(model.encode(["hello world", "foo"]), axis=1), 1.0, atol=1e-5)

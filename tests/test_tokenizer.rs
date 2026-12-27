@@ -162,3 +162,21 @@ fn special_tokens_in_the_text_are_kept() {
     assert_eq!(ids.last(), Some(&sep));
     assert!(!tokenizer.tokenize("hello", None).contains(&cls));
 }
+
+#[test]
+fn wordpiece_unk_token_outside_vocab_is_rejected() {
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(TOKENIZER).unwrap()).unwrap();
+    json["model"]["unk_token"] = "[NOPE]".into();
+    for pre_tokenizer in ["BertPreTokenizer", "Whitespace"] {
+        json["pre_tokenizer"] = serde_json::json!({"type": pre_tokenizer});
+        let json = json.to_string();
+        let from_bytes = StaticTokenizer::from_bytes(&json);
+        let from_crate = StaticTokenizer::from_tokenizer(tokenizers::from_str(&json).unwrap());
+        for result in [from_bytes, from_crate] {
+            let msg = result
+                .expect_err("unk_token outside the vocab must be rejected")
+                .to_string();
+            assert!(msg.contains("unk_token not found in vocabulary"), "{msg}");
+        }
+    }
+}

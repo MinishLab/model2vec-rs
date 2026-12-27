@@ -74,8 +74,10 @@ fn main() {
     let batch_fast = || {
         black_box(fast.tokenize_flat(&lines, None));
     };
+    let mut inputs: Vec<Vec<String>> = (0..=reps).map(|_| lines.clone()).collect();
     let batch_crate = || {
-        black_box(crate_tok.encode(lines.clone(), &options).wait().unwrap());
+        let input = inputs.pop().expect("one input per timed run");
+        black_box(crate_tok.encode(input, &options).wait().unwrap());
     };
 
     let time = |f: &mut dyn FnMut()| {

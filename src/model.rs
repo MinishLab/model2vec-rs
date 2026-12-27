@@ -450,7 +450,12 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
             let json: Value = serde_json::from_str(&json).context("failed to parse serialized tokenizer")?;
             json["model"]["unk_token"].as_str().map(lookup).transpose()?
         }
-        Model::WordPiece(model) => model.unk_token().map(lookup).transpose()?,
+        Model::WordPiece(model) => {
+            let unk = model
+                .unk_token()
+                .ok_or_else(|| anyhow!("WordPiece unk_token not found in vocabulary"))?;
+            Some(lookup(unk)?)
+        }
         Model::WordLevel(model) => Some(lookup(model.unk_token())?),
         Model::Unigram(model) => model.unk_id().map(|id| id as usize),
         _ => None,
