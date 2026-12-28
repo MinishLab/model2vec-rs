@@ -81,7 +81,7 @@ struct Case {
 
 impl Case {
     fn new(tokenizer_path: &str, dim: usize, (weights, mapping, normalize): (bool, bool, bool)) -> Self {
-        let tokenizer = Tokenizer::from_file(tokenizer_path).expect("load fixture tokenizer");
+        let tokenizer = tokenizers::from_file(tokenizer_path).expect("load fixture tokenizer");
         let vocab = tokenizer.get_vocab_size(true);
         let mut rng = Rng(0xD1B54A32D192ED03 ^ (dim as u64) << 4 ^ (weights as u64) << 1 ^ mapping as u64);
         let rows = if mapping { MAPPED_ROWS } else { vocab };

@@ -2,7 +2,7 @@
 name = "model2vec-rs-python"
 version = "0.6.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Python bindings for model2vec-rs"
 license = "MIT"
 readme = "README.md"
@@ -17,4 +17,5 @@ model2vec-rs = { path = ".." }
 pyo3 = { version = "0.29", features = ["abi3-py310", "anyhow"] }
 numpy = "0.29"
 ndarray = "0.15"
-tokenizers = { version = "0.21", default-features = false }
+tokenizers = { version = "1.0.0", default-features = false }
+rayon = "1.10"

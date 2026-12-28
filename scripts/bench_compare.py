@@ -152,8 +152,6 @@ def run_bench(binary: Path, args: dict[str, str], threads: str) -> tuple[list[fl
     if threads != "all":
         env["RAYON_NUM_THREADS"] = threads
         env["RAYON_RS_NUM_THREADS"] = threads
-        if threads == "1":
-            env["TOKENIZERS_PARALLELISM"] = "false"
     cmd = [str(binary), *(f"{k}={v}" for k, v in args.items())]
     out = run(cmd, env=env, capture_output=True).stdout
     samples, checksum, texts, dim = [], "", 0, 0

@@ -1,7 +1,8 @@
 use std::any::Any;
 use std::path::PathBuf;
-use std::str::FromStr;
-use std::sync::Arc;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use model2vec_rs::model::{DEFAULT_MAX_LENGTH, SharedSlice, StaticModel as RustStaticModel, StaticTokenizer};
 use model2vec_rs::sparse::{SparseConfig, SparseRows, SparseStaticModel as RustSparseStaticModel};
@@ -14,8 +15,53 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMemoryView};
-use tokenizers::Tokenizer;
-use tokenizers::utils::parallelism;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+
+/// The id of the process that imported the module.
+static IMPORT_PID: OnceLock<u32> = OnceLock::new();
+
+/// A thread pool built in a forked child, and the child's process id.
+struct ChildPool {
+    pid: u32,
+    pool: ThreadPool,
+}
+
+/// The pool of the latest process to build one. Pools are never freed, so a
+/// pointer loaded from here stays valid.
+static CHILD_POOL: AtomicPtr<ChildPool> = AtomicPtr::new(ptr::null_mut());
+
+/// The pool of the forked child `pid`, shared by all its threads.
+fn child_pool(pid: u32) -> &'static ThreadPool {
+    loop {
+        let current = CHILD_POOL.load(Ordering::Acquire);
+        // SAFETY: non-null pointers in `CHILD_POOL` come from `Box::into_raw` and are never freed.
+        if let Some(child) = unsafe { current.as_ref() }
+            && child.pid == pid
+        {
+            return &child.pool;
+        }
+        let pool = ThreadPoolBuilder::new().build().expect("failed to build thread pool");
+        let fresh = Box::into_raw(Box::new(ChildPool { pid, pool }));
+        match CHILD_POOL.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` is now in `CHILD_POOL`, which never frees it.
+            Ok(_) => return unsafe { &(*fresh).pool },
+            // SAFETY: `fresh` was never published, so no other reference to it exists.
+            Err(_) => drop(unsafe { Box::from_raw(fresh) }),
+        }
+    }
+}
+
+/// Run `f` without the GIL. In a forked child, whose copy of rayon's global
+/// pool has no threads, `f` runs in a pool built in the child.
+fn detach<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    py.detach(|| {
+        let pid = std::process::id();
+        if IMPORT_PID.get().is_none_or(|&import_pid| import_pid == pid) {
+            return f();
+        }
+        child_pool(pid).install(f)
+    })
+}
 
 /// The data of a C-contiguous NumPy array over a read-only buffer, which it keeps alive.
 struct NumpySlice<T> {
@@ -177,7 +223,9 @@ impl StaticModel {
         subfolder: Option<&str>,
         max_length: MaxLength,
     ) -> PyResult<Self> {
-        let model = py.detach(|| RustStaticModel::from_pretrained(path, token, normalize, subfolder))?;
+        let model = detach(py, || {
+            RustStaticModel::from_pretrained(path, token, normalize, subfolder)
+        })?;
         let max_length = max_length.or(model.max_length());
         Ok(Self {
             model: model.with_max_length(max_length),
@@ -210,14 +258,14 @@ impl StaticModel {
         token_mapping: Option<PyReadonlyArray1<'_, i64>>,
         max_length: Option<usize>,
     ) -> PyResult<Self> {
-        let tokenizer = Tokenizer::from_str(tokenizer)
+        let tokenizer = tokenizers::from_str(tokenizer)
             .map_err(|e| PyValueError::new_err(format!("failed to load tokenizer: {e}")))?;
         let (rows, cols) = embeddings.dim();
         let vocab_size = tokenizer
             .get_vocab(true)
-            .values()
+            .map(|(_, id)| id)
             .max()
-            .map_or(0, |&id| id as usize + 1);
+            .map_or(0, |id| id as usize + 1);
         let token_mapping = token_mapping
             .map(|mapping| {
                 mapping
@@ -310,14 +358,14 @@ impl StaticModel {
         let dim = self.model.dim();
         match sentences {
             Sentences::Single(sentence) => {
-                let embedding = py.detach(|| {
+                let embedding = detach(py, || {
                     self.model
                         .encode_flat_with_args(std::slice::from_ref(&sentence), max_length, normalize)
                 });
                 Ok(embedding.into_pyarray(py).into_any())
             }
             Sentences::Many(sentences) => {
-                let flat = py.detach(|| match batch_size {
+                let flat = detach(py, || match batch_size {
                     None => self.model.encode_flat_with_args(&sentences, max_length, normalize),
                     Some(batch_size) => {
                         let mut flat = Vec::with_capacity(sentences.len() * dim);
@@ -496,8 +544,7 @@ impl SparseStaticModel {
     #[staticmethod]
     #[pyo3(signature = (path, token=None, subfolder=None))]
     fn from_pretrained(py: Python<'_>, path: PathBuf, token: Option<&str>, subfolder: Option<&str>) -> PyResult<Self> {
-        let model = py
-            .detach(|| RustSparseStaticModel::from_pretrained(path, token, subfolder))
+        let model = detach(py, || RustSparseStaticModel::from_pretrained(path, token, subfolder))
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         if i32::try_from(model.dim()).is_err() {
             return Err(PyValueError::new_err(
@@ -570,7 +617,7 @@ impl SparseStaticModel {
         let indices_view = read_only_view(py, &indices, Ix1((*indices).as_ref().len()))?;
         let data_view = read_only_view(py, &data, Ix1((*data).as_ref().len()))?;
         let indices = Arc::new(AsU32(indices)) as SharedSlice<u32>;
-        let model = py.detach(|| {
+        let model = detach(py, || {
             let tokenizer = StaticTokenizer::from_bytes(tokenizer)?;
             RustSparseStaticModel::from_shared_csr(tokenizer, indptr, indices, data)
         });
@@ -614,7 +661,7 @@ impl SparseStaticModel {
         let config = self.model.config();
         let max_length = max_length.or(config.and_then(|c| c.max_length));
         let norm_coefficient = resolve("norm_coefficient", norm_coefficient, config, |c| c.norm_coefficient)?;
-        let rows = py.detach(|| match &sentences {
+        let rows = detach(py, || match &sentences {
             Sentences::Single(sentence) => {
                 self.model
                     .encode_query(std::slice::from_ref(sentence), max_length, norm_coefficient)
@@ -649,7 +696,7 @@ impl SparseStaticModel {
         let k1 = resolve("k1", k1, config, |c| c.k1)?;
         let length_exponent = resolve("length_exponent", length_exponent, config, |c| c.length_exponent)?;
         let pool_exponent = resolve("pool_exponent", pool_exponent, config, |c| c.pool_exponent)?;
-        let rows = py.detach(|| match &sentences {
+        let rows = detach(py, || match &sentences {
             Sentences::Single(sentence) => self.model.encode_document(
                 std::slice::from_ref(sentence),
                 max_length,
@@ -695,14 +742,14 @@ impl PyTokenizer {
     /// Load a tokenizer from a `tokenizer.json` string.
     #[staticmethod]
     fn from_str(py: Python<'_>, tokenizer: &str) -> PyResult<Self> {
-        let tokenizer = py.detach(|| StaticTokenizer::from_bytes(tokenizer))?;
+        let tokenizer = detach(py, || StaticTokenizer::from_bytes(tokenizer))?;
         Ok(Self { tokenizer })
     }
 
     /// Load a tokenizer from a `tokenizer.json` file.
     #[staticmethod]
     fn from_file(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
-        let tokenizer = py.detach(|| StaticTokenizer::from_file(path))?;
+        let tokenizer = detach(py, || StaticTokenizer::from_file(path))?;
         Ok(Self { tokenizer })
     }
 
@@ -730,7 +777,7 @@ impl PyTokenizer {
         sentences: Sentences,
         max_length: Option<usize>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-        let (ids, offsets) = py.detach(|| {
+        let (ids, offsets) = detach(py, || {
             let (ids, offsets) = match &sentences {
                 Sentences::Single(sentence) => self.tokenizer.tokenize_flat(std::slice::from_ref(sentence), max_length),
                 Sentences::Many(sentences) => self.tokenizer.tokenize_flat(sentences, max_length),
@@ -764,8 +811,8 @@ impl PyTokenizer {
         self.tokenizer.vocab_size()
     }
 
-    /// Which implementation the tokenizer uses: "wordpiece" or "unigram" for the custom WordPiece
-    /// tokenizer or Unigram model, or "tokenizers" for the `tokenizers` crate.
+    /// Which implementation the tokenizer uses: "wordpiece" for the custom WordPiece tokenizer, or
+    /// "tokenizers" for the `tokenizers` crate.
     #[getter]
     fn backend(&self) -> &'static str {
         self.tokenizer.backend().as_str()
@@ -780,14 +827,6 @@ impl PyTokenizer {
     }
 }
 
-/// Disable parallel encoding in a forked child, whose copy of the thread pool has no threads.
-#[pyfunction]
-fn _disable_parallelism_after_fork() {
-    if parallelism::has_parallelism_been_used() {
-        parallelism::set_parallelism(false);
-    }
-}
-
 #[pymodule]
 #[pyo3(name = "model2vec_rs")]
 fn model2vec_rs_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -795,11 +834,6 @@ fn model2vec_rs_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTokenizer>()?;
     m.add_class::<SparseStaticModel>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    let os = m.py().import("os")?;
-    if os.hasattr("register_at_fork")? {
-        let kwargs = PyDict::new(m.py());
-        kwargs.set_item("after_in_child", wrap_pyfunction!(_disable_parallelism_after_fork, m)?)?;
-        os.call_method("register_at_fork", (), Some(&kwargs))?;
-    }
+    IMPORT_PID.get_or_init(std::process::id);
     Ok(())
 }

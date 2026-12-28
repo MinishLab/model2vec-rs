@@ -7,8 +7,7 @@
 use std::sync::OnceLock;
 
 use model2vec_rs::model::StaticModel;
-use serde_json::Value;
-use tokenizers::{Tokenizer, models::ModelWrapper};
+use tokenizers::{EncodeOptions, Override, Tokenizer, pipeline::Model};
 
 const WORDPIECE_TOKENIZER: &str = "tests/fixtures/test-model-float32/tokenizer.json";
 const UNIGRAM_TOKENIZER: &str = "tests/fixtures/test-model-vocab-quantized/tokenizer.json";
@@ -192,12 +191,16 @@ fn reference_ids(tokenizer: &Tokenizer, texts: &[String], max_length: Option<usi
             None => t.clone(),
         })
         .collect();
+    let mut options = EncodeOptions::no_specials();
+    options.truncation = Override::Off;
+    options.padding = Override::Off;
     tokenizer
-        .encode_batch_fast::<String>(truncated, false)
+        .encode(truncated, &options)
+        .wait()
         .expect("reference tokenization failed")
         .iter()
         .map(|enc| {
-            let mut ids: Vec<usize> = enc.get_ids().iter().map(|&i| i as usize).collect();
+            let mut ids: Vec<usize> = enc.ids().iter().map(|&i| i as usize).collect();
             if let Some(m) = max_length {
                 ids.truncate(m);
             }
@@ -209,19 +212,15 @@ fn reference_ids(tokenizer: &Tokenizer, texts: &[String], max_length: Option<usi
 
 fn unk_id(tokenizer: &Tokenizer) -> Option<usize> {
     let id = match tokenizer.get_model() {
-        ModelWrapper::WordPiece(m) => tokenizer.token_to_id(&m.unk_token),
-        ModelWrapper::Unigram(m) => serde_json::to_value(m)
-            .unwrap()
-            .get("unk_id")
-            .and_then(Value::as_u64)
-            .map(|id| id as u32),
-        other => panic!("unexpected tokenizer model in test: {other:?}"),
+        Model::WordPiece(m) => m.unk_token().and_then(|unk| tokenizer.token_to_id(unk)),
+        Model::Unigram(m) => m.unk_id(),
+        _ => panic!("unexpected tokenizer model in test"),
     };
     id.map(|id| id as usize)
 }
 
 fn median_token_length(tokenizer: &Tokenizer) -> usize {
-    let mut lens: Vec<usize> = tokenizer.get_vocab(false).keys().map(|t| t.len()).collect();
+    let mut lens: Vec<usize> = tokenizer.get_vocab(false).map(|(t, _)| t.len()).collect();
     lens.sort_unstable();
     lens.get(lens.len() / 2).copied().unwrap_or(1)
 }
@@ -246,7 +245,7 @@ fn assert_bit_identical(case: &Case, what: &str, got: &[Vec<f32>], want: &[Vec<f
 const MAX_LENGTHS: [Option<usize>; 4] = [Some(512), Some(7), Some(0), None];
 
 fn check_all(tokenizer_path: &str, dims: &[usize]) {
-    let tokenizer = Tokenizer::from_file(tokenizer_path).expect("load fixture tokenizer");
+    let tokenizer = tokenizers::from_file(tokenizer_path).expect("load fixture tokenizer");
     let texts = corpus();
     let ids: Vec<Vec<Vec<usize>>> = MAX_LENGTHS
         .iter()
@@ -300,7 +299,7 @@ fn unigram_pooling_matches_reference() {
 
 #[test]
 fn encode_flat_of_no_texts_is_empty() {
-    let tokenizer = Tokenizer::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
+    let tokenizer = tokenizers::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
     let model = Case::new(&tokenizer, 64, Extras::None, true).model();
     assert!(model.encode_flat(&[]).is_empty());
     assert!(model.encode(&[]).is_empty());
@@ -308,7 +307,7 @@ fn encode_flat_of_no_texts_is_empty() {
 
 #[test]
 fn interleaved_lengths_reuse_buffers_correctly() {
-    let tokenizer = Tokenizer::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
+    let tokenizer = tokenizers::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
     let case = Case::new(&tokenizer, 256, Extras::None, true);
     let model = case.model();
     let long = vec!["hello"; 600].join(" ");
@@ -330,7 +329,7 @@ fn interleaved_lengths_reuse_buffers_correctly() {
 
 #[test]
 fn clones_share_results_across_threads() {
-    let tokenizer = Tokenizer::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
+    let tokenizer = tokenizers::from_file(WORDPIECE_TOKENIZER).expect("load fixture tokenizer");
     let case = Case::new(&tokenizer, 512, Extras::Weights, true);
     let model = case.model();
     let texts = corpus();

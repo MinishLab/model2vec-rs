@@ -199,9 +199,8 @@ class Tokenizer:
     def vocab_size(self) -> int:
         """One past the largest token ID the tokenizer can produce."""
     @property
-    def backend(self) -> Literal["wordpiece", "unigram", "tokenizers"]:
+    def backend(self) -> Literal["wordpiece", "tokenizers"]:
         """Which implementation the tokenizer uses.
 
-        "wordpiece" or "unigram" for the custom WordPiece tokenizer or Unigram model, or "tokenizers" for the
-        `tokenizers` crate.
+        "wordpiece" for the custom WordPiece tokenizer, or "tokenizers" for the `tokenizers` crate.
         """
