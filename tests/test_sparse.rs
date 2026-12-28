@@ -324,7 +324,7 @@ fn write_model(dir: &Path, tensors: &Tensors, config: &Value) {
             ("embeddings.indices", view(&tensors.indices)),
             ("embeddings.data", view(&tensors.data)),
         ],
-        &metadata,
+        metadata,
     )
     .unwrap();
     std::fs::write(dir.join("model.safetensors"), bytes).unwrap();

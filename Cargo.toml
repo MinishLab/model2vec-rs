@@ -25,7 +25,7 @@ wasm         = ["local-only", "tokenizers/regex"]
 [dependencies]
 tokenizers = { version = "1.0.0", default-features = false, features = ["bpe", "unigram", "wordpiece", "wordlevel", "normalizers", "unicode-scripts", "convert"] }
 rayon = "1.10"
-safetensors = "0.5"
+safetensors = "0.8"
 hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optional = true }
 ureq = { version = "2", optional = true }
 clap = { version = "4.0", features = ["derive"], optional = true }
