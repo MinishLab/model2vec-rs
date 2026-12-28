@@ -445,10 +445,11 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
             .ok_or_else(|| anyhow!("unk_token '{tok}' not found in vocabulary"))
     };
     let unk_token_id = match tokenizer.get_model() {
-        Model::BPE(_) => {
-            let json = tokenizers::to_json(tokenizer).map_err(|e| anyhow!("failed to serialize tokenizer: {e}"))?;
-            let json: Value = serde_json::from_str(&json).context("failed to parse serialized tokenizer")?;
-            json["model"]["unk_token"].as_str().map(lookup).transpose()?
+        Model::BPE(model) => {
+            let config = model
+                .to_config()
+                .map_err(|e| anyhow!("failed to read BPE config: {e}"))?;
+            config.unk_token.as_deref().map(lookup).transpose()?
         }
         Model::WordPiece(model) => {
             let unk = model

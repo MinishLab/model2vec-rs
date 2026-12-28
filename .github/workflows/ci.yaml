@@ -23,8 +23,8 @@ jobs:
             build: cargo build --no-default-features --features fancy-regex --verbose
             test: cargo test --no-default-features --features fancy-regex --verbose
           - name: local-only
-            build: cargo build --no-default-features --features onig,local-only --verbose
-            test: cargo test --no-default-features --features onig,local-only --verbose
+            build: cargo build --no-default-features --features fancy-regex,local-only --verbose
+            test: cargo test --no-default-features --features fancy-regex,local-only --verbose
 
     steps:
       - name: Checkout

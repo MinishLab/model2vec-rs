@@ -138,15 +138,15 @@ scores = csr_matrix(documents, shape=(2, model.dim)) @ csr_matrix(query, shape=(
 
 ### Feature flags
 
-- `default`: native build with `onig` tokenization and HuggingFace hub downloads
+- `default`: native build with `fancy-regex` tokenization and HuggingFace hub downloads
 - `cli`: the command-line tool
-- `fancy-regex`: an alternative tokenizer regex backend for native builds
+- `fancy-regex`: the tokenizer regex backend for native builds
 - `local-only`: no hub downloads, only local paths or `from_bytes`
 - `wasm`: a minimal WebAssembly build that loads models with `from_bytes`
 
 ```bash
 # native local-only build
-cargo build --no-default-features --features onig,local-only
+cargo build --no-default-features --features fancy-regex,local-only
 
 # wasm (requires the getrandom backend config)
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \

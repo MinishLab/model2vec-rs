@@ -144,6 +144,25 @@ fn backend_reports_the_implementation() {
 }
 
 #[test]
+fn bpe_unk_token_is_read_and_filtered() {
+    for (unk_token, expected) in [(Some("<unk>"), Some(3)), (None, None)] {
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "dropout": null, "unk_token": unk_token, "continuing_subword_prefix": null,
+                      "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+                      "ignore_merges": false, "vocab": {"a": 0, "b": 1, "ab": 2, "<unk>": 3},
+                      "merges": [["a", "b"]]},
+        });
+        let crate_tokenizer = tokenizers::from_str(&json.to_string()).unwrap();
+        assert_eq!(crate_ids(&crate_tokenizer, "abzab").contains(&3), expected.is_some());
+        let tokenizer = StaticTokenizer::from_tokenizer(crate_tokenizer).unwrap();
+        assert_eq!(tokenizer.unk_token_id(), expected);
+        assert_eq!(tokenizer.tokenize("abzab", None), vec![2, 2]);
+    }
+}
+
+#[test]
 fn char_cut_can_leave_no_ids() {
     let tokenizer = StaticTokenizer::from_file(TOKENIZER).unwrap();
     let text = format!("{}hello world", " ".repeat(2 * tokenizer.median_token_length()));
